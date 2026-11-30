@@ -64,15 +64,157 @@ test('active snapshot shares in-flight scan within one plugin instance', async (
   const h = harness();
   setConnected(h);
   let count = 0;
+  const activeRoute = async () => {
+    count += 1;
+    await new Promise(resolve => setImmediate(resolve));
+    return response({ data: {} });
+  };
+  h.route('GET', '/api/session/active', activeRoute);
+  const [left, right] = await Promise.all([active(h), active(h)]);
+  assert.deepEqual(left.instances, []);
+  assert.deepEqual(right.instances, []);
+  assert.equal(count, 1);
+});
+
+test('active and question sources share an overlapping live active-map GET', async () => {
+  const h = harness();
+  setConnected(h);
+  let count = 0;
   h.route('GET', '/api/session/active', async () => {
     count += 1;
     await new Promise(resolve => setImmediate(resolve));
     return response({ data: {} });
   });
-  const [left, right] = await Promise.all([active(h), active(h)]);
-  assert.deepEqual(left.instances, []);
-  assert.deepEqual(right.instances, []);
+  const [activity, questions] = await Promise.all([
+    h.service.source({ category: 'opencode', item: 'active_session' }),
+    h.service.source({ category: 'opencode', item: 'question' })
+  ]);
+  assert.deepEqual(activity.instances, []);
+  assert.deepEqual(questions.instances, []);
   assert.equal(count, 1);
+});
+
+test('active scan and question source share per-session form and metadata GETs', async () => {
+  const h = harness();
+  setConnected(h);
+  h.route('GET', '/api/session/active', async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    return response({ data: { ses_shared: { type: 'running' } } });
+  });
+  let sessionFetched;
+  const sessionStarted = new Promise(resolve => { sessionFetched = resolve; });
+  h.route('GET', '/api/session/ses_shared', () => {
+    sessionFetched();
+    return response({ data: session('ses_shared', 'Shared') });
+  });
+  h.route('GET', '/api/session/ses_shared/permission', response({ data: [] }));
+  let formFetched;
+  const formStarted = new Promise(resolve => { formFetched = resolve; });
+  let releaseForm;
+  const formGate = new Promise(resolve => { releaseForm = resolve; });
+  h.route('GET', '/api/session/ses_shared/form', async () => {
+    formFetched();
+    await formGate;
+    return response({ data: [] });
+  });
+  const pending = Promise.all([
+    h.service.source({ category: 'opencode', item: 'active_session' }),
+    h.service.source({ category: 'opencode', item: 'question' })
+  ]);
+  await Promise.all([sessionStarted, formStarted]);
+  await new Promise(resolve => setImmediate(resolve));
+  releaseForm();
+  const [activeResult, questionResult] = await pending;
+  assert.equal(activeResult.instances.length, 1);
+  assert.deepEqual(questionResult.instances, []);
+  assert.equal(h.requests.filter(req => req.path === '/api/session/active').length, 1);
+  assert.equal(h.requests.filter(req => req.path === '/api/session/ses_shared').length, 1);
+  assert.equal(h.requests.filter(req => req.path === '/api/session/ses_shared/form').length, 1);
+});
+
+test('active-map seeded after a slow scan keeps expiry anchored to active-map validation', async () => {
+  const h = harness();
+  setConnected(h);
+  h.route('GET', '/api/session/active', response({ data: { ses_slowmap: { type: 'running' } } }));
+  h.route('GET', '/api/session/ses_slowmap', async () => {
+    h.setNow(1700000006000);
+    return response({ data: session('ses_slowmap', 'Slow map') });
+  });
+  h.route('GET', '/api/session/ses_slowmap/permission', response({ data: [] }));
+  h.route('GET', '/api/session/ses_slowmap/form', response({ data: [] }));
+  await h.service.source({ category: 'opencode', item: 'active_session' });
+  assert.equal(readCache(h).entries['active-map'], undefined);
+});
+
+test('in-flight source reads partition delimiter-containing credentials', async () => {
+  const h = harness();
+  setConnected(h);
+  const originalGet = h.storage.getItem.bind(h.storage);
+  let stateReads = 0;
+  const stateA = { ...(h.storage.values.get(STATE)), username: 'a\nb', password: 'c' };
+  const stateB = { ...(h.storage.values.get(STATE)), username: 'a', password: 'b\nc' };
+  h.storage.values.set(STATE, stateA);
+  h.storage.getItem = async key => {
+    if (key !== STATE) return originalGet(key);
+    stateReads += 1;
+    return stateReads === 1 ? stateA : stateB;
+  };
+  let count = 0;
+  const activeRoute = async () => {
+    count += 1;
+    await new Promise(resolve => setImmediate(resolve));
+    return response({ data: {} });
+  };
+  h.route('GET', '/api/session/active', activeRoute);
+  h.route('GET', '/api/session/active', activeRoute);
+  const [first, second] = await Promise.all([
+    h.service.source({ category: 'opencode', item: 'active_session' }),
+    h.service.source({ category: 'opencode', item: 'question' })
+  ]);
+  assert.deepEqual(first.instances, []);
+  assert.deepEqual(second.instances, []);
+  assert.equal(count, 2);
+});
+
+test('legacy cache metadata in-flight work partitions by password', async () => {
+  const h = harness();
+  setConnected(h);
+  const firstState = { ...(h.storage.values.get(STATE)), password: 'first-secret', cache_generation: undefined };
+  const secondState = { ...firstState, password: 'second-secret' };
+  h.storage.values.set(STATE, firstState);
+  const originalGet = h.storage.getItem.bind(h.storage);
+  let legacyReadStarted;
+  const started = new Promise(resolve => { legacyReadStarted = resolve; });
+  let releaseLegacyRead;
+  const gate = new Promise(resolve => { releaseLegacyRead = resolve; });
+  let legacyReads = 0;
+  h.storage.getItem = async key => {
+    if (key === STATE && legacyReads < 2) return legacyReads++ === 0 ? firstState : secondState;
+    if (key === 'opencode.plugin.cache.meta.v1') {
+      legacyReads += 1;
+      if (legacyReads === 2) {
+        legacyReadStarted();
+        await gate;
+      }
+    }
+    return originalGet(key);
+  };
+  let activeReads = 0;
+  const activeRoute = async () => {
+    activeReads += 1;
+    return response({ data: {} });
+  };
+  h.route('GET', '/api/session/active', activeRoute);
+  h.route('GET', '/api/session/active', activeRoute);
+  const first = h.service.source({ category: 'opencode', item: 'active_session' });
+  await started;
+  h.storage.values.set(STATE, secondState);
+  const second = h.service.source({ category: 'opencode', item: 'question' });
+  await second;
+  releaseLegacyRead();
+  await first;
+  assert.equal(activeReads, 2);
+  assert.deepEqual(h.unexpected, []);
 });
 
 test('malformed secure snapshot cache falls back to fresh active scan without clearing settings', async () => {
@@ -328,6 +470,33 @@ test('completed reply cache expires after sixty seconds', async () => {
   assert.equal(h.requests.filter(req => req.path === '/api/session/ses_expire/message').length, 2);
 });
 
+test('mark-chat-read message lookup stays separate from source history coalescing', async () => {
+  const h = harness();
+  setConnected(h, { selected: { session_id: 'ses_mark', title: 'Mark' } });
+  const sessionReply = () => response({ data: session('ses_mark', 'Mark', { time: { created: 1, updated: 1005 } }) });
+  h.route('GET', '/api/session/ses_mark', async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    return sessionReply();
+  });
+  h.route('GET', '/api/session/ses_mark', sessionReply);
+  const message = () => response({ data: [{
+    id: 'msg_mark', type: 'assistant', time: { created: 900, completed: 1000 },
+    content: [{ type: 'text', text: 'latest' }]
+  }], cursor: { next: null } });
+  h.route('GET', req => req.path === '/api/session/ses_mark/message', async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    return message();
+  });
+  h.route('GET', req => req.path === '/api/session/ses_mark/message', message);
+  const [sourceResult, actionResult] = await Promise.all([
+    h.service.source({ category: 'opencode', item: 'reply' }),
+    h.service.action({ action: 'mark_chat_read', args: { session_id: 'ses_mark' } })
+  ]);
+  assert.equal(sourceResult.instances[0].properties.text.longText.text, 'latest');
+  assert.match(actionResult.text, /marked read/);
+  assert.equal(h.requests.filter(req => req.path === '/api/session/ses_mark/message').length, 2);
+});
+
 test('twenty completed reply cache hits share one active-map read and fit bounded cache', async () => {
   const h = harness();
   const ids = Array.from({ length: 20 }, (_, index) => `ses_cache${index}`);
@@ -374,6 +543,133 @@ test('warm completed reply cache reads CACHE once per source call', async () => 
   const second = await h.service.source({ category: 'opencode', item: 'replies' });
   assert.equal(second.instances.length, 20);
   assert.equal(reads.count, 1);
+});
+
+test('replies source batches ten new reply snapshots into one cache commit', async () => {
+  const h = harness();
+  const ids = Array.from({ length: 10 }, (_, index) => `ses_batch${index}`);
+  await populateWarmReplies(h, ids);
+  const cache = readCache(h);
+  Object.keys(cache.entries).forEach(key => { if (key.startsWith('reply:')) delete cache.entries[key]; });
+  cache.entries['active-map'] = { expires: 1700000060000, written: 1700000000000, value: { ids: [] } };
+  writeCache(h, cache);
+  ids.forEach((id, index) => h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: `msg_batch${index}`, type: 'assistant', time: { created: 900, completed: 1000 }, content: [{ type: 'text', text: `batch ${index}` }] }],
+    cursor: { next: null }
+  })));
+
+  let writes = 0;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE) writes += 1;
+    return originalSet(key, value);
+  };
+  const result = await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(result.instances.length, 10);
+  assert.equal(writes, 1);
+  assert.equal(Object.keys(readCache(h).entries).filter(key => key.startsWith('reply:')).length, 10);
+  assert.deepEqual(h.unexpected, []);
+});
+
+test('newer source batch wins when older batch waits behind a cache commit', { timeout: 5000 }, async () => {
+  const h = harness();
+  const id = 'ses_order';
+  await populateWarmReplies(h, [id]);
+  const cache = readCache(h);
+  delete cache.entries['reply:' + id];
+  cache.entries['active-map'] = { expires: 1700000060000, written: 1700000000000, value: { ids: [] } };
+  writeCache(h, cache);
+
+  const originalSet = h.storage.setItem.bind(h.storage);
+  let entered;
+  const writeStarted = new Promise(resolve => { entered = resolve; });
+  let release;
+  const writeGate = new Promise(resolve => { release = resolve; });
+  let block = true;
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE && block) {
+      block = false;
+      entered();
+      await writeGate;
+    }
+    return originalSet(key, value);
+  };
+  h.route('GET', '/api/session/active', response({ data: {} }));
+  const blocker = h.service.source({ category: 'opencode', item: 'active_session' });
+  await writeStarted;
+
+  let firstFetched;
+  const firstDone = new Promise(resolve => { firstFetched = resolve; });
+  let secondFetched;
+  const secondDone = new Promise(resolve => { secondFetched = resolve; });
+  let messageRequest = 0;
+  const replyRoute = async () => {
+    messageRequest += 1;
+    if (messageRequest === 1) firstFetched();
+    else secondFetched();
+    return response({ data: [{
+      id: messageRequest === 1 ? 'msg_old' : 'msg_new', type: 'assistant',
+      time: { created: 900, completed: 1000 },
+      content: [{ type: 'text', text: messageRequest === 1 ? 'older' : 'newer' }]
+    }], cursor: { next: null } });
+  };
+  h.route('GET', req => req.path === `/api/session/${id}/message`, replyRoute);
+  h.route('GET', req => req.path === `/api/session/${id}/message`, replyRoute);
+  const older = h.service.source({ category: 'opencode', item: 'replies' });
+  await firstDone;
+  await new Promise(resolve => setImmediate(resolve));
+  const newer = h.service.source({ category: 'opencode', item: 'replies' });
+  await secondDone;
+  release();
+  await Promise.all([blocker, older, newer]);
+  assert.equal(readCache(h).entries['reply:' + id].value.text, 'newer');
+});
+
+test('new direct reply commit beats older batch that finishes later', async () => {
+  const h = harness();
+  const ids = ['ses_ordera', 'ses_orderb'];
+  await populateWarmReplies(h, ids);
+  setConnected(h, { selected: { session_id: ids[0], title: ids[0] }, reply_count: 2 });
+  const cache = readCache(h);
+  ids.forEach(id => { delete cache.entries['reply:' + id]; });
+  cache.entries['active-map'] = { expires: 1700000060000, written: 1700000000000, value: { ids: [] } };
+  writeCache(h, cache);
+  h.route('GET', `/api/session/${ids[0]}`, response({ data: session(ids[0], ids[0], { time: { created: 1, updated: 1005 } }) }));
+
+  let firstReady;
+  const firstReadyPromise = new Promise(resolve => { firstReady = resolve; });
+  let secondStarted;
+  const secondStartedPromise = new Promise(resolve => { secondStarted = resolve; });
+  let releaseSecond;
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  const oldMessage = response({ data: [{
+    id: 'msg_order_old', type: 'assistant', time: { created: 900, completed: 1000 },
+    content: [{ type: 'text', text: 'older batch' }]
+  }], cursor: { next: null } });
+  const newMessage = response({ data: [{
+    id: 'msg_order_new', type: 'assistant', time: { created: 900, completed: 1001 },
+    content: [{ type: 'text', text: 'new direct' }]
+  }], cursor: { next: null } });
+  h.route('GET', req => req.path === `/api/session/${ids[0]}/message`, async () => {
+    firstReady();
+    return oldMessage;
+  });
+  h.route('GET', req => req.path === `/api/session/${ids[0]}/message`, newMessage);
+  h.route('GET', req => req.path === `/api/session/${ids[1]}/message`, async () => {
+    secondStarted();
+    await secondGate;
+    return oldMessage;
+  });
+
+  const olderBatch = h.service.source({ category: 'opencode', item: 'replies' });
+  await Promise.all([firstReadyPromise, secondStartedPromise]);
+  await new Promise(resolve => setImmediate(resolve));
+  const newerDirect = h.service.source({ category: 'opencode', item: 'reply' });
+  const directResult = await newerDirect;
+  assert.equal(directResult.instances[0].properties.text.longText.text, 'new direct');
+  releaseSecond();
+  await olderBatch;
+  assert.equal(readCache(h).entries['reply:' + ids[0]].value.text, 'new direct');
 });
 
 test('concurrent warm source calls keep isolated request cache contexts', async () => {
