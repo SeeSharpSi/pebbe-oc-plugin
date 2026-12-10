@@ -27,6 +27,18 @@ function countCacheReads(h) {
   return counter;
 }
 
+function countStorageReads(h) {
+  const counter = { cache: 0, state: 0 };
+  const original = h.storage.getItem.bind(h.storage);
+  h.storage.getItem = async key => {
+    const value = await original(key);
+    if (key === CACHE) counter.cache += 1;
+    else if (key === STATE) counter.state += 1;
+    return value;
+  };
+  return counter;
+}
+
 function readCache(h) {
   const raw = h.storage.values.get(CACHE);
   return typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -44,6 +56,21 @@ function addFreshReplyRoutes(h, ids) {
 
 function addActiveRoutes(h, count = 20) {
   for (let index = 0; index < count; index += 1) h.route('GET', '/api/session/active', response({ data: {} }));
+}
+
+function recreatedService(h, nowValue = 1700000000000) {
+  return createService({ storage: h.storage, fetch: async (url, options) => {
+    const parsed = new URL(url);
+    const req = { path: parsed.pathname, method: options.method || 'GET', search: parsed.searchParams };
+    h.requests.push(req);
+    const index = h.routes.findIndex(route => route.method === req.method && route.match(req));
+    if (index < 0) {
+      h.unexpected.push(`Unexpected request: ${req.method} ${parsed.pathname}${parsed.search}`);
+      throw new Error('unexpected');
+    }
+    const [route] = h.routes.splice(index, 1);
+    return typeof route.result === 'function' ? route.result(req) : route.result;
+  }, now: () => nowValue });
 }
 
 async function populateWarmReplies(h, ids) {
@@ -143,7 +170,24 @@ test('active-map seeded after a slow scan keeps expiry anchored to active-map va
   h.route('GET', '/api/session/ses_slowmap/permission', response({ data: [] }));
   h.route('GET', '/api/session/ses_slowmap/form', response({ data: [] }));
   await h.service.source({ category: 'opencode', item: 'active_session' });
-  assert.equal(readCache(h).entries['active-map'], undefined);
+  const cache = readCache(h);
+  assert.equal(cache && cache.entries['active-map'], undefined);
+  assert.equal(cache && cache.entries.active, undefined);
+});
+
+test('active snapshot and active-map cache entries share one observed reading', async () => {
+  const h = harness();
+  setConnected(h);
+  h.route('GET', '/api/session/active', response({ data: { ses_sharedtime: { type: 'running' } } }));
+  h.route('GET', '/api/session/ses_sharedtime', response({ data: session('ses_sharedtime', 'Shared time') }));
+  h.route('GET', '/api/session/ses_sharedtime/permission', response({ data: [] }));
+  h.route('GET', '/api/session/ses_sharedtime/form', response({ data: [] }));
+  await active(h);
+  const cache = readCache(h);
+  assert.equal(cache.entries.active.written, 1700000000000);
+  assert.equal(cache.entries['active-map'].written, 1700000000000);
+  assert.equal(cache.entries.active.expires, 1700000005000);
+  assert.equal(cache.entries['active-map'].expires, 1700000005000);
 });
 
 test('in-flight source reads partition delimiter-containing credentials', async () => {
@@ -151,13 +195,20 @@ test('in-flight source reads partition delimiter-containing credentials', async 
   setConnected(h);
   const originalGet = h.storage.getItem.bind(h.storage);
   let stateReads = 0;
-  const stateA = { ...(h.storage.values.get(STATE)), username: 'a\nb', password: 'c' };
-  const stateB = { ...(h.storage.values.get(STATE)), username: 'a', password: 'b\nc' };
+  const stateA = { ...(h.storage.values.get(STATE)), username: 'a\nb', password: 'c', cache_generation: undefined };
+  const stateB = { ...(h.storage.values.get(STATE)), username: 'a', password: 'b\nc', cache_generation: undefined };
   h.storage.values.set(STATE, stateA);
   h.storage.getItem = async key => {
     if (key !== STATE) return originalGet(key);
     stateReads += 1;
     return stateReads === 1 ? stateA : stateB;
+  };
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    // Keep cache metadata unavailable so this test exercises the live
+    // in-flight partition path, not the cache-generation retry path.
+    if (key === 'opencode.plugin.cache.meta.v1') throw new Error('cache metadata unavailable');
+    return originalSet(key, value);
   };
   let count = 0;
   const activeRoute = async () => {
@@ -330,13 +381,14 @@ test('late cache write after reconnect is rejected by persisted generation', asy
   await started;
   h.route('GET', '/api/info', response({ version: '2.2.1' }));
   await h.service.config({ type: 'connect', url: 'http://localhost:4096', username: 'opencode', password: 'rotated' });
+  h.route('GET', '/api/session/active', response({ data: {} }));
   release();
   await pendingSource;
   const rawLateCache = h.storage.values.get(CACHE);
   const lateCache = typeof rawLateCache === 'string' ? JSON.parse(rawLateCache) : rawLateCache;
   const rawFinalState = h.storage.values.get(STATE);
   const finalState = typeof rawFinalState === 'string' ? JSON.parse(rawFinalState) : rawFinalState;
-  assert.notEqual(lateCache && lateCache.generation, finalState.cache_generation);
+  assert.equal(lateCache && lateCache.generation, finalState.cache_generation);
 
   h.route('GET', '/api/session/active', response({ data: {} }));
   await active(h);
@@ -528,21 +580,39 @@ test('twenty completed reply cache hits share one active-map read and fit bounde
   assert.ok(Buffer.byteLength(String(h.storage.values.get(CACHE)), 'utf8') <= 262144);
 });
 
-test('warm completed reply cache reads CACHE once per source call', async () => {
+test('warm completed reply cache reads one generation-checked envelope and never writes', async () => {
   const h = harness();
   const ids = Array.from({ length: 20 }, (_, index) => `ses_warm${index}`);
   await populateWarmReplies(h, ids);
-  const reads = countCacheReads(h);
+  const reads = countStorageReads(h);
+  let writes = 0;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE) writes += 1;
+    return originalSet(key, value);
+  };
+  const requestsBefore = h.requests.length;
 
   const first = await h.service.source({ category: 'opencode', item: 'replies' });
   assert.equal(first.instances.length, 20);
   assert.deepEqual(h.unexpected, []);
-  assert.equal(reads.count, 1);
+  assert.equal(reads.cache, 1);
+  // Phase 2 baseline was 42 STATE reads for 20 warm replies: one generation
+  // check per reply lookup plus one per active-map lookup. One request-scoped
+  // envelope and one final fence keep this fixed and independent of the count.
+  assert.equal(reads.state, 3);
+  assert.equal(writes, 0);
+  assert.equal(h.requests.length, requestsBefore);
 
-  reads.count = 0;
+  reads.cache = 0;
+  reads.state = 0;
+  writes = 0;
   const second = await h.service.source({ category: 'opencode', item: 'replies' });
   assert.equal(second.instances.length, 20);
-  assert.equal(reads.count, 1);
+  assert.equal(reads.cache, 1);
+  assert.equal(reads.state, 3);
+  assert.equal(writes, 0);
+  assert.equal(h.requests.length, requestsBefore);
 });
 
 test('replies source batches ten new reply snapshots into one cache commit', async () => {
@@ -710,6 +780,7 @@ test('cache writes merge persisted entries written by a concurrent request', asy
 
   const pending = h.service.source({ category: 'opencode', item: 'replies' });
   await started;
+  h.setNow(1700000001000);
   h.route('GET', '/api/session/active', response({ data: {} }));
   await h.service.source({ category: 'opencode', item: 'active_session' });
   release();
@@ -726,10 +797,11 @@ test('generation rotation or disconnect during a request drops the memoized enve
     await t.test(mode, async () => {
       const h = harness();
       const ids = Array.from({ length: 20 }, (_, index) => `ses_${mode}${index}`);
-      await populateWarmReplies(h, ids);
+      const { rows } = await populateWarmReplies(h, ids);
       const messagesBefore = h.requests.filter(req => req.path.endsWith('/message')).length;
       addFreshReplyRoutes(h, ids);
       addActiveRoutes(h);
+      h.route('GET', '/api/session', response(page(rows)));
 
       const original = h.storage.getItem.bind(h.storage);
       let mutated = false;
@@ -747,19 +819,909 @@ test('generation rotation or disconnect during a request drops the memoized enve
         return value;
       };
 
-      const result = await h.service.source({ category: 'opencode', item: 'replies' });
-      assert.equal(result.instances.length, 20);
-      assert.deepEqual(result.instances.map(instance => instance.properties.text.longText.text), ids.map((_, index) => `fresh ${index}`));
-      assert.equal(h.requests.filter(req => req.path.endsWith('/message')).length - messagesBefore, 20);
+      const sourceCall = h.service.source({ category: 'opencode', item: 'replies' });
       if (mode === 'rotate') {
-        assert.equal(readCache(h).generation, 'gen');
+        const result = await sourceCall;
+        assert.equal(result.instances.length, 20);
+        assert.deepEqual(result.instances.map(instance => instance.properties.text.longText.text), ids.map((_, index) => `fresh ${index}`));
+        assert.equal(h.requests.filter(req => req.path.endsWith('/message')).length - messagesBefore, 20);
+        assert.equal(readCache(h).generation, 'gen-rotated');
         const state = h.storage.values.get(STATE);
         assert.equal((typeof state === 'string' ? JSON.parse(state) : state).cache_generation, 'gen-rotated');
       } else {
+        await assert.rejects(sourceCall, error => error.code === 'AUTH_REQUIRED');
         assert.equal(h.storage.values.has(STATE), false);
       }
     });
   }
+});
+
+test('generation rotation or disconnect during a direct reply cache read drops the entry', async t => {
+  for (const mode of ['rotate', 'disconnect']) {
+    await t.test('direct reply ' + mode, async () => {
+      const h = harness();
+      const id = `ses_direct_${mode}`;
+      await populateWarmReplies(h, [id]);
+      h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+      h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+      h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+        data: [{ id: 'msg_direct_fresh', type: 'assistant', time: { created: 900, completed: 1000 }, content: [{ type: 'text', text: 'fresh direct' }] }],
+        cursor: { next: null }
+      }));
+      h.route('GET', '/api/session/active', response({ data: {} }));
+
+      const original = h.storage.getItem.bind(h.storage);
+      let mutated = false;
+      h.storage.getItem = async key => {
+        const value = await original(key);
+        if (key === CACHE && !mutated) {
+          mutated = true;
+          if (mode === 'rotate') {
+            const state = h.storage.values.get(STATE);
+            h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+          } else {
+            h.storage.values.delete(STATE);
+          }
+        }
+        return value;
+      };
+
+      if (mode === 'rotate') {
+        const result = await h.service.source({ category: 'opencode', item: 'reply' });
+        assert.equal(result.instances[0].properties.text.longText.text, 'fresh direct');
+        assert.deepEqual(h.unexpected, []);
+        assert.equal(readCache(h).generation, 'gen-rotated');
+        const state = h.storage.values.get(STATE);
+        assert.equal((typeof state === 'string' ? JSON.parse(state) : state).cache_generation, 'gen-rotated');
+      } else {
+        await assert.rejects(h.service.source({ category: 'opencode', item: 'reply' }), error => error.code === 'AUTH_REQUIRED');
+        assert.equal(h.storage.values.has(STATE), false);
+      }
+    });
+
+    await t.test('active snapshot ' + mode, async () => {
+      const h = harness();
+      setConnected(h);
+      h.route('GET', '/api/session/active', response({ data: { ses_active_old: { type: 'running' } } }));
+      h.route('GET', '/api/session/ses_active_old', response({ data: session('ses_active_old', 'Old') }));
+      h.route('GET', '/api/session/ses_active_old/permission', response({ data: [] }));
+      h.route('GET', '/api/session/ses_active_old/form', response({ data: [] }));
+      await active(h);
+
+      h.route('GET', '/api/session/active', response({ data: { ses_active_new: { type: 'running' } } }));
+      h.route('GET', '/api/session/ses_active_new', response({ data: session('ses_active_new', 'New') }));
+      h.route('GET', '/api/session/ses_active_new/permission', response({ data: [] }));
+      h.route('GET', '/api/session/ses_active_new/form', response({ data: [] }));
+
+      const original = h.storage.getItem.bind(h.storage);
+      let mutated = false;
+      h.storage.getItem = async key => {
+        const value = await original(key);
+        if (key === CACHE && !mutated) {
+          mutated = true;
+          if (mode === 'rotate') {
+            const state = h.storage.values.get(STATE);
+            h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+          } else {
+            h.storage.values.delete(STATE);
+          }
+        }
+        return value;
+      };
+
+      if (mode === 'rotate') {
+        const result = await active(h);
+        assert.deepEqual(result.instances.map(instance => instance.instanceId), ['ses_active_new']);
+        assert.deepEqual(h.unexpected, []);
+        assert.equal(readCache(h).generation, 'gen-rotated');
+      } else {
+        await assert.rejects(active(h), error => error.code === 'AUTH_REQUIRED');
+        assert.equal(h.storage.values.has(STATE), false);
+      }
+    });
+  }
+});
+
+test('rotation during a cache write await is fenced before returning cached reply data', async () => {
+  const h = harness();
+  const id = 'ses_fence';
+  await populateWarmReplies(h, [id]);
+  const cache = readCache(h);
+  delete cache.entries['active-map'];
+  writeCache(h, cache);
+
+  h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+  h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+  h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: 'msg_fence_fresh', type: 'assistant', time: { created: 900, completed: 1000 }, content: [{ type: 'text', text: 'fresh after fence' }] }],
+    cursor: { next: null }
+  }));
+  h.route('GET', '/api/session/active', response({ data: {} }));
+
+  let rotated = false;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE && !rotated) {
+      rotated = true;
+      const state = h.storage.values.get(STATE);
+      h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+    }
+    return originalSet(key, value);
+  };
+
+  const result = await h.service.source({ category: 'opencode', item: 'reply' });
+  assert.equal(rotated, true);
+  assert.equal(result.instances[0].properties.text.longText.text, 'fresh after fence');
+  assert.deepEqual(h.unexpected, []);
+  const state = h.storage.values.get(STATE);
+  assert.equal((typeof state === 'string' ? JSON.parse(state) : state).cache_generation, 'gen-rotated');
+  assert.equal(readCache(h).generation, 'gen-rotated');
+});
+
+test('cached reply notification is fenced when the connection generation rotates', async () => {
+  const notifications = [];
+  const h = harness({ showNotification: notification => notifications.push(notification) });
+  const id = 'ses_alert';
+  const alertsKey = 'opencode.plugin.reply-alerts.v1';
+  setConnected(h, { reply_alerts: true, reply_count: 1, selected: { session_id: id, title: id } });
+
+  h.route('GET', '/api/session', response(page([session(id, id, { time: { created: 1, updated: 1700000001000 } })])));
+  h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: 'msg_known', type: 'assistant', time: { created: 900, completed: 1700000001000 }, content: [{ type: 'text', text: 'known baseline' }] }],
+    cursor: { next: null }
+  }));
+  await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(notifications.length, 0);
+
+  const cache = readCache(h);
+  cache.entries['sessions:first'].value.data[0].time.updated = 1700000059000;
+  cache.entries['reply:' + id].value = {
+    id: 'msg_cached', text: 'cached alert', created: 900, completed: 1700000059000,
+    updated: 1700000059000, finish: 'stop', failed: false
+  };
+  writeCache(h, cache);
+
+  h.route('GET', '/api/session', response(page([session(id, id, { time: { created: 1, updated: 1700000059000 } })])));
+  h.route('GET', '/api/session/active', response({ data: {} }));
+  h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: 'msg_known', type: 'assistant', time: { created: 900, completed: 1700000001000 }, content: [{ type: 'text', text: 'known baseline' }] }],
+    cursor: { next: null }
+  }));
+
+  let rotated = false;
+  const original = h.storage.getItem.bind(h.storage);
+  h.storage.getItem = async key => {
+    const value = await original(key);
+    if (key === alertsKey && !rotated) {
+      rotated = true;
+      const state = h.storage.values.get(STATE);
+      h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+    }
+    return value;
+  };
+
+  const result = await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(rotated, true);
+  assert.equal(notifications.length, 0, 'posted a notification from a rotated cache generation');
+  assert.equal(result.instances[0].properties.text.longText.text, 'known baseline');
+  assert.deepEqual(h.unexpected, []);
+  const state = h.storage.values.get(STATE);
+  assert.equal((typeof state === 'string' ? JSON.parse(state) : state).cache_generation, 'gen-rotated');
+  assert.equal(readCache(h).generation, 'gen-rotated');
+});
+
+test('rotation during the cache write merge cannot clobber a newer generation cache', async () => {
+  const h = harness();
+  setConnected(h);
+  writeCache(h, {
+    version: 1, generation: 'gen', url: 'http://localhost:4096', username: 'opencode', entries: {}
+  });
+  const newerCache = {
+    version: 1, generation: 'gen-rotated', url: 'http://localhost:4096', username: 'opencode',
+    entries: {
+      'sessions:other': { expires: 1700000060000, written: 1700000000000, value: page([]) }
+    }
+  };
+  h.route('GET', '/api/session/active', response({ data: {} }));
+  h.route('GET', '/api/session/active', response({ data: {} }));
+
+  let cacheReads = 0;
+  let rotated = false;
+  const originalGet = h.storage.getItem.bind(h.storage);
+  h.storage.getItem = async key => {
+    const value = await originalGet(key);
+    if (key === CACHE) {
+      cacheReads += 1;
+      if (cacheReads === 2 && !rotated) {
+        rotated = true;
+        const state = h.storage.values.get(STATE);
+        h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+        writeCache(h, newerCache);
+      }
+    }
+    return value;
+  };
+
+  const result = await active(h);
+  assert.deepEqual(result.instances, []);
+  assert.equal(rotated, true);
+  const cache = readCache(h);
+  assert.equal(cache.generation, 'gen-rotated');
+  assert.ok(cache.entries['sessions:other'], 'newer generation cache was clobbered by an old write');
+  assert.equal(h.requests.filter(req => req.path === '/api/session/active').length, 2);
+});
+
+test('foreign page cache older than the request is replaced by a newer observation', async () => {
+  const h = harness();
+  setConnected(h);
+  writeCache(h, {
+    version: 1, generation: 'gen', url: 'http://localhost:4096', username: 'opencode',
+    entries: {
+      'sessions:first': { expires: 1700000060000, written: 1700000000000, value: page([session('ses_old_page', 'Old page')]) }
+    }
+  });
+  h.route('GET', '/api/session', response(page([session('ses_new_a', 'Alpha'), session('ses_new_b', 'Alphabet')])));
+
+  const service = recreatedService(h, 1700000001000);
+  await assert.rejects(
+    service.action({ action: 'send_to_agent', args: { message: 'hello', chat_id: 'Alpha' } }),
+    error => error.code === 'INVALID_ARGS' && /ambiguous/i.test(error.message)
+  );
+  assert.equal(h.requests.some(req => req.method === 'POST'), false);
+  const cache = readCache(h);
+  assert.deepEqual(cache.entries['sessions:first'].value.data.map(item => item.id), ['ses_new_a', 'ses_new_b']);
+  assert.equal(cache.entries['sessions:first'].written, 1700000001000);
+});
+
+test('foreign active pair older than the request is replaced together', async () => {
+  const h = harness();
+  setConnected(h);
+  h.route('GET', '/api/session/active', response({ data: { ses_active_old: { type: 'running' } } }));
+  h.route('GET', '/api/session/ses_active_old', response({ data: session('ses_active_old', 'Old') }));
+  h.route('GET', '/api/session/ses_active_old/permission', response({ data: [] }));
+  h.route('GET', '/api/session/ses_active_old/form', response({ data: [] }));
+  await active(h);
+
+  const oldCache = readCache(h);
+  oldCache.entries.active.value = { sessions: [] };
+  writeCache(h, oldCache);
+
+  h.route('GET', '/api/session/active', response({ data: { ses_active_new: { type: 'running' } } }));
+  h.route('GET', '/api/session/ses_active_new', response({ data: session('ses_active_new', 'New') }));
+  h.route('GET', '/api/session/ses_active_new/permission', response({ data: [] }));
+  h.route('GET', '/api/session/ses_active_new/form', response({ data: [] }));
+
+  const service = recreatedService(h, 1700000001000);
+  const result = await service.source({ category: 'opencode', item: 'active_session' });
+  assert.deepEqual(result.instances.map(instance => instance.instanceId), ['ses_active_new']);
+  const cache = readCache(h);
+  assert.deepEqual(cache.entries['active-map'].value.ids, ['ses_active_new']);
+  assert.equal(cache.entries.active.written, 1700000001000);
+  assert.equal(cache.entries['active-map'].written, 1700000001000);
+  assert.equal(cache.entries.active.expires, cache.entries['active-map'].expires);
+});
+
+test('post-source retry does not double-post a cached reply notification', async () => {
+  const notifications = [];
+  const h = harness({ showNotification: notification => notifications.push(notification) });
+  const id = 'ses_alert_retry';
+  const alertsKey = 'opencode.plugin.reply-alerts.v1';
+  setConnected(h, { reply_alerts: true, reply_count: 1, selected: { session_id: id, title: id } });
+
+  h.route('GET', '/api/session', response(page([session(id, id, { time: { created: 1, updated: 1700000001000 } })])));
+  h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: 'msg_known', type: 'assistant', time: { created: 900, completed: 1700000001000 }, content: [{ type: 'text', text: 'known baseline' }] }],
+    cursor: { next: null }
+  }));
+  await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(notifications.length, 0);
+
+  const cache = readCache(h);
+  cache.entries['sessions:first'].value.data[0].time.updated = 1700000059000;
+  cache.entries['reply:' + id].value = {
+    id: 'msg_cached', text: 'cached alert', created: 900, completed: 1700000059000,
+    updated: 1700000059000, finish: 'stop', failed: false
+  };
+  writeCache(h, cache);
+
+  h.route('GET', '/api/session', response(page([session(id, id, { time: { created: 1, updated: 1700000059000 } })])));
+  h.route('GET', '/api/session/active', response({ data: {} }));
+  h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: 'msg_known', type: 'assistant', time: { created: 900, completed: 1700000001000 }, content: [{ type: 'text', text: 'known baseline' }] }],
+    cursor: { next: null }
+  }));
+
+  let rotated = false;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === alertsKey && !rotated) {
+      rotated = true;
+      const state = h.storage.values.get(STATE);
+      h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+    }
+    return originalSet(key, value);
+  };
+
+  const result = await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(rotated, true);
+  assert.equal(notifications.length, 1, 'post-source retry posted the same cached reply again');
+  assert.equal(result.instances[0].properties.text.longText.text, 'known baseline');
+  assert.equal(readCache(h).generation, 'gen-rotated');
+});
+
+test('cache miss rotation fences before any old endpoint request', async t => {
+  for (const mode of ['null envelope', 'foreign generation envelope']) {
+    await t.test(mode, async () => {
+      const h = harness();
+      const oldState = {
+        url: 'http://old.example:4096', username: 'old-user', password: 'old-pass', version: '2.2.1',
+        mode: 'default_chat', directory: '/workspace', selected: null, lastSessionID: null,
+        nicknames: {}, cache_generation: 'gen'
+      };
+      h.storage.values.set(STATE, oldState);
+      if (mode === 'foreign generation envelope') {
+        writeCache(h, {
+          version: 1, generation: 'foreign-gen', url: oldState.url, username: oldState.username, entries: {}
+        });
+      }
+
+      let oldGets = 0;
+      let newGets = 0;
+      h.route('GET', req => req.url.startsWith('http://old.example:4096/') && req.path === '/api/session/active', () => {
+        oldGets += 1;
+        return response({ data: {} });
+      });
+      h.route('GET', req => req.url.startsWith('http://new.example:4096/') && req.path === '/api/session/active', () => {
+        newGets += 1;
+        return response({ data: {} });
+      });
+
+      let rotated = false;
+      const originalGet = h.storage.getItem.bind(h.storage);
+      h.storage.getItem = async key => {
+        const value = await originalGet(key);
+        if (key === CACHE && !rotated) {
+          rotated = true;
+          h.storage.values.set(STATE, {
+            ...oldState, url: 'http://new.example:4096', username: 'new-user', password: 'new-pass', cache_generation: 'gen-new'
+          });
+        }
+        return value;
+      };
+
+      const result = await active(h);
+      assert.deepEqual(result.instances, []);
+      assert.equal(rotated, true);
+      assert.equal(oldGets, 0, 'old endpoint was requested after the rotation was observable');
+      assert.equal(newGets, 1);
+      assert.deepEqual(h.unexpected, []);
+    });
+  }
+});
+
+test('config list does not expose CACHE_STALE on a generation race', async () => {
+  const h = harness();
+  setConnected(h);
+  let rotated = false;
+  const originalGet = h.storage.getItem.bind(h.storage);
+  h.storage.getItem = async key => {
+    const value = await originalGet(key);
+    if (key === CACHE && !rotated) {
+      rotated = true;
+      const state = h.storage.values.get(STATE);
+      h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+    }
+    return value;
+  };
+  h.route('GET', '/api/session', response(page([session('ses_list_fresh', 'Fresh list')])));
+
+  const result = await h.service.config({ type: 'list' });
+  assert.equal(rotated, true);
+  assert.deepEqual(result.sessions.map(entry => entry.session_id), ['ses_list_fresh']);
+  assert.equal(result.next_cursor, null);
+  assert.equal(h.requests.filter(req => req.path === '/api/session').length, 1);
+});
+
+test('config list preserves live errors after a cache generation race', async () => {
+  const h = harness();
+  setConnected(h);
+  let rotated = false;
+  const originalGet = h.storage.getItem.bind(h.storage);
+  h.storage.getItem = async key => {
+    const value = await originalGet(key);
+    if (key === CACHE && !rotated) {
+      rotated = true;
+      const state = h.storage.values.get(STATE);
+      h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+    }
+    return value;
+  };
+  h.route('GET', '/api/session', response({ error: 'server failed' }, 500));
+
+  await assert.rejects(
+    h.service.config({ type: 'list' }),
+    error => error.code === 'PLUGIN_UNAVAILABLE' && error.code !== 'CACHE_STALE'
+  );
+  assert.equal(rotated, true);
+});
+
+test('config list fences initial live page rotation and disconnect', async t => {
+  await t.test('rotation retries once to the fresh page', async () => {
+    const h = harness();
+    setConnected(h);
+    h.route('GET', '/api/session', () => {
+      const state = h.storage.values.get(STATE);
+      h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+      return response(page([session('ses_old_list', 'Old list')]));
+    });
+    h.route('GET', '/api/session', response(page([session('ses_fresh_list', 'Fresh list')])));
+
+    const result = await h.service.config({ type: 'list' });
+    assert.deepEqual(result.sessions.map(entry => entry.session_id), ['ses_fresh_list']);
+    assert.equal(h.requests.filter(req => req.path === '/api/session').length, 2);
+    const state = h.storage.values.get(STATE);
+    assert.equal((typeof state === 'string' ? JSON.parse(state) : state).cache_generation, 'gen-rotated');
+  });
+
+  await t.test('disconnect rejects instead of returning an empty page', async () => {
+    const h = harness();
+    setConnected(h);
+    h.route('GET', '/api/session', () => {
+      h.storage.values.delete(STATE);
+      return response(page([]));
+    });
+
+    await assert.rejects(h.service.config({ type: 'list' }), error => error.code === 'AUTH_REQUIRED');
+    assert.equal(h.storage.values.has(STATE), false);
+  });
+});
+
+test('config list fences its one live retry', async t => {
+  for (const mode of ['rotation', 'disconnect']) {
+    await t.test(mode, async () => {
+      const h = harness();
+      setConnected(h);
+      let rotated = false;
+      const originalGet = h.storage.getItem.bind(h.storage);
+      h.storage.getItem = async key => {
+        const value = await originalGet(key);
+        if (key === CACHE && !rotated) {
+          rotated = true;
+          const state = h.storage.values.get(STATE);
+          h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+        }
+        return value;
+      };
+      h.route('GET', '/api/session', () => {
+        if (mode === 'disconnect') {
+          h.storage.values.delete(STATE);
+          return response(page([]));
+        }
+        const state = h.storage.values.get(STATE);
+        h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-second' });
+        return response(page([session('ses_retry_list', 'Retry list')]));
+      });
+
+      await assert.rejects(
+        h.service.config({ type: 'list' }),
+        error => mode === 'disconnect' ? error.code === 'AUTH_REQUIRED' : error.code === 'PLUGIN_UNAVAILABLE' && error.code !== 'CACHE_STALE'
+      );
+      assert.equal(rotated, true);
+      assert.equal(h.requests.filter(req => req.path === '/api/session').length, 1);
+      if (mode === 'disconnect') assert.equal(h.storage.values.has(STATE), false);
+    });
+  }
+});
+
+test('config list rejects a cursor after a live page rotation', async () => {
+  const h = harness();
+  setConnected(h);
+  h.route('GET', '/api/session', () => {
+    const state = h.storage.values.get(STATE);
+    h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+    return response(page([session('ses_cursor_old', 'Old cursor page')], 'opaque-cursor'));
+  });
+
+  await assert.rejects(
+    h.service.config({ type: 'list', cursor: 'opaque-cursor' }),
+    error => error.code === 'PLUGIN_UNAVAILABLE' && error.code !== 'CACHE_STALE'
+  );
+  assert.equal(h.requests.filter(req => req.path === '/api/session').length, 1);
+});
+
+test('config list keeps legacy no-generation fallback functional', async () => {
+  const h = harness();
+  h.storage.values.set(STATE, {
+    url: 'http://localhost:4096', username: 'opencode', password: 'pässword', version: '2.2.1',
+    mode: 'default_chat', directory: '/workspace', selected: null, lastSessionID: null, nicknames: {}
+  });
+  h.route('GET', '/api/session', response(page([session('ses_legacy_list', 'Legacy list')])));
+
+  const result = await h.service.config({ type: 'list' });
+  assert.deepEqual(result.sessions.map(entry => entry.session_id), ['ses_legacy_list']);
+  assert.equal(result.next_cursor, null);
+});
+
+test('config list treats a newly persisted generation as a legacy rotation', async () => {
+  const h = harness();
+  h.storage.values.set(STATE, {
+    url: 'http://localhost:4096', username: 'opencode', password: 'pässword', version: '2.2.1',
+    mode: 'default_chat', directory: '/workspace', selected: null, lastSessionID: null, nicknames: {}
+  });
+  h.route('GET', '/api/session', () => {
+    const state = h.storage.values.get(STATE);
+    h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-new' });
+    return response(page([session('ses_legacy_old', 'Legacy old')]));
+  });
+  h.route('GET', '/api/session', response(page([session('ses_legacy_fresh', 'Legacy fresh')])));
+
+  const result = await h.service.config({ type: 'list' });
+  assert.deepEqual(result.sessions.map(entry => entry.session_id), ['ses_legacy_fresh']);
+  assert.equal(h.requests.filter(req => req.path === '/api/session').length, 2);
+  const state = h.storage.values.get(STATE);
+  assert.equal((typeof state === 'string' ? JSON.parse(state) : state).cache_generation, 'gen-new');
+});
+
+test('generation-less notification fallback still alerts when cache metadata is unavailable', async () => {
+  const notifications = [];
+  const h = harness({ showNotification: notification => notifications.push(notification) });
+  const id = 'ses_genless_alert';
+  h.storage.values.set(STATE, {
+    url: 'http://localhost:4096', username: 'opencode', password: 'pässword', version: '2.2.1',
+    mode: 'default_chat', directory: '/workspace', selected: { session_id: id, title: id },
+    lastSessionID: null, nicknames: {}, reply_count: 1, reply_alerts: true
+  });
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === 'opencode.plugin.cache.meta.v1') throw new Error('cache metadata unavailable');
+    return originalSet(key, value);
+  };
+
+  const addReplies = (completedAt, messageID, text) => {
+    h.route('GET', '/api/session', response(page([session(id, id, { time: { created: 1, updated: completedAt } })])));
+    h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+      data: [{ id: messageID, type: 'assistant', time: { created: 900, completed: completedAt }, content: [{ type: 'text', text }] }],
+      cursor: { next: null }
+    }));
+  };
+
+  addReplies(1700000001000, 'msg_genless_base', 'base');
+  await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(notifications.length, 0);
+  h.setNow(1700000060000);
+  addReplies(1700000059000, 'msg_genless_new', 'new');
+  await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(notifications.length, 1);
+  assert.deepEqual(h.unexpected, []);
+});
+
+test('direct noncacheable replies are fenced after connection changes', async t => {
+  const oldMessages = {
+    incomplete: { id: 'msg_old_incomplete', type: 'assistant', time: { created: 900 }, content: [{ type: 'text', text: 'old incomplete' }] },
+    failed: { id: 'msg_old_failed', type: 'assistant', time: { created: 900, completed: 1000 }, content: [{ type: 'text', text: 'old failed' }], error: { type: 'provider', message: 'failed' } },
+    textless: { id: 'msg_old_textless', type: 'assistant', time: { created: 900, completed: 1000 }, content: [] }
+  };
+  for (const mode of Object.keys(oldMessages)) {
+    await t.test(mode + ' rotation', async () => {
+      const h = harness();
+      const id = `ses_noncache_${mode}`;
+      setConnected(h, { mode: 'default_chat', selected: { session_id: id, title: id }, cache_generation: 'gen' });
+      h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+      h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+      h.route('GET', req => req.path === `/api/session/${id}/message`, () => {
+        const state = h.storage.values.get(STATE);
+        h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated', password: 'rotated' });
+        return response({ data: [oldMessages[mode]], cursor: { next: null } });
+      });
+      h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+        data: [{ id: `msg_fresh_${mode}`, type: 'assistant', time: { created: 900, completed: 1000 }, content: [{ type: 'text', text: 'fresh reply' }] }],
+        cursor: { next: null }
+      }));
+
+      const result = await h.service.source({ category: 'opencode', item: 'reply' });
+      assert.equal(result.instances.length, 1);
+      assert.equal(result.instances[0].properties.text.longText.text, 'fresh reply');
+      assert.deepEqual(h.unexpected, []);
+      const state = h.storage.values.get(STATE);
+      assert.equal((typeof state === 'string' ? JSON.parse(state) : state).cache_generation, 'gen-rotated');
+    });
+
+    await t.test(mode + ' disconnect', async () => {
+      const h = harness();
+      const id = `ses_noncache_disc_${mode}`;
+      setConnected(h, { mode: 'default_chat', selected: { session_id: id, title: id }, cache_generation: 'gen' });
+      h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+      h.route('GET', req => req.path === `/api/session/${id}/message`, () => {
+        h.storage.values.delete(STATE);
+        return response({ data: [oldMessages[mode]], cursor: { next: null } });
+      });
+
+      await assert.rejects(
+        h.service.source({ category: 'opencode', item: 'reply' }),
+        error => error.code === 'AUTH_REQUIRED'
+      );
+      assert.equal(h.storage.values.has(STATE), false);
+    });
+  }
+});
+
+test('older active observation cannot overwrite a committed newer snapshot', async () => {
+  const h = harness();
+  setConnected(h);
+  const oldID = 'ses_active_older_observation';
+  const newID = 'ses_active_newer_observation';
+  let oldMetadataStarted;
+  const oldStarted = new Promise(resolve => { oldMetadataStarted = resolve; });
+  let releaseOld;
+  const oldGate = new Promise(resolve => { releaseOld = resolve; });
+
+  h.route('GET', '/api/session/active', response({ data: { [oldID]: { type: 'running' } } }));
+  h.route('GET', '/api/session/active', response({ data: { [newID]: { type: 'running' } } }));
+  h.route('GET', `/api/session/${oldID}`, async () => {
+    oldMetadataStarted();
+    await oldGate;
+    return response({ data: session(oldID, 'Older observation') });
+  });
+  h.route('GET', `/api/session/${oldID}/permission`, response({ data: [] }));
+  h.route('GET', `/api/session/${oldID}/form`, response({ data: [] }));
+  h.route('GET', `/api/session/${newID}`, response({ data: session(newID, 'Newer observation') }));
+  h.route('GET', `/api/session/${newID}/permission`, response({ data: [] }));
+  h.route('GET', `/api/session/${newID}/form`, response({ data: [] }));
+
+  const older = h.service.source({ category: 'opencode', item: 'active_session' });
+  await oldStarted;
+  const newerService = recreatedService(h, 1700000000000);
+  const newer = await newerService.source({ category: 'opencode', item: 'active_session' });
+  assert.deepEqual(newer.instances.map(instance => instance.instanceId), [newID]);
+  releaseOld();
+  const oldResult = await older;
+  assert.deepEqual(oldResult.instances.map(instance => instance.instanceId), [oldID]);
+
+  const persisted = readCache(h);
+  assert.deepEqual(persisted.entries['active-map'].value.ids, [newID]);
+  assert.deepEqual(persisted.entries.active.value.sessions.map(detail => detail.session.id), [newID]);
+
+  const before = h.requests.length;
+  const third = await recreatedService(h, 1700000000000).source({ category: 'opencode', item: 'active_session' });
+  assert.deepEqual(third.instances.map(instance => instance.instanceId), [newID]);
+  assert.equal(h.requests.length, before, 'third source could not reuse the newer active cache');
+});
+
+test('cold snapshot write disconnect never returns old live data', async () => {
+  const h = harness();
+  setConnected(h);
+  const id = 'ses_cold_disconnect';
+  h.route('GET', '/api/session/active', response({ data: { [id]: { type: 'running' } } }));
+  h.route('GET', `/api/session/${id}`, response({ data: session(id, 'Old live data') }));
+  h.route('GET', `/api/session/${id}/permission`, response({ data: [] }));
+  h.route('GET', `/api/session/${id}/form`, response({ data: [] }));
+
+  let removed = false;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE && !removed) {
+      removed = true;
+      h.storage.values.delete(STATE);
+    }
+    return originalSet(key, value);
+  };
+
+  await assert.rejects(
+    active(h),
+    error => error.code === 'AUTH_REQUIRED'
+  );
+  assert.equal(removed, true);
+  assert.equal(h.storage.values.has(STATE), false);
+});
+
+test('empty live results are only returned while the connection remains valid', async t => {
+  await t.test('connected rotation retries to a valid empty result', async () => {
+    const h = harness();
+    setConnected(h);
+    h.route('GET', '/api/session/active', response({ data: {} }));
+    h.route('GET', '/api/session/active', response({ data: {} }));
+
+    let rotated = false;
+    const originalSet = h.storage.setItem.bind(h.storage);
+    h.storage.setItem = async (key, value) => {
+      if (key === CACHE && !rotated) {
+        rotated = true;
+        const state = h.storage.values.get(STATE);
+        h.storage.values.set(STATE, { ...(typeof state === 'string' ? JSON.parse(state) : state), cache_generation: 'gen-rotated' });
+      }
+      return originalSet(key, value);
+    };
+
+    const result = await active(h);
+    assert.deepEqual(result.instances, []);
+    assert.equal(rotated, true);
+    assert.equal(h.requests.filter(req => req.path === '/api/session/active').length, 2);
+    assert.equal(readCache(h).generation, 'gen-rotated');
+  });
+
+  await t.test('disconnect during an empty result write rejects', async () => {
+    const h = harness();
+    setConnected(h);
+    h.route('GET', '/api/session/active', response({ data: {} }));
+
+    let removed = false;
+    const originalSet = h.storage.setItem.bind(h.storage);
+    h.storage.setItem = async (key, value) => {
+      if (key === CACHE && !removed) {
+        removed = true;
+        h.storage.values.delete(STATE);
+      }
+      return originalSet(key, value);
+    };
+
+    await assert.rejects(active(h), error => error.code === 'AUTH_REQUIRED');
+    assert.equal(removed, true);
+    assert.equal(h.storage.values.has(STATE), false);
+  });
+});
+
+test('older separate service instance skips a no-op reply commit after a newer write', async () => {
+  const h = harness();
+  const id = 'ses_overlap';
+  await populateWarmReplies(h, [id]);
+  const cache = readCache(h);
+  delete cache.entries['reply:' + id];
+  writeCache(h, cache);
+  const other = recreatedService(h);
+
+  h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1005 } }) }));
+  h.route('GET', `/api/session/${id}`, response({ data: session(id, id, { time: { created: 1, updated: 1006 } }) }));
+  let oldStarted;
+  const oldStartedPromise = new Promise(resolve => { oldStarted = resolve; });
+  let releaseOld;
+  const oldGate = new Promise(resolve => { releaseOld = resolve; });
+  h.route('GET', req => req.path === `/api/session/${id}/message`, async () => {
+    oldStarted();
+    await oldGate;
+    return response({
+      data: [{ id: 'msg_overlap_old', type: 'assistant', time: { created: 900, completed: 1000 }, content: [{ type: 'text', text: 'older live' }] }],
+      cursor: { next: null }
+    });
+  });
+  h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: 'msg_overlap_new', type: 'assistant', time: { created: 900, completed: 1001 }, content: [{ type: 'text', text: 'newer cache' }] }],
+    cursor: { next: null }
+  }));
+
+  let writes = 0;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE) writes += 1;
+    return originalSet(key, value);
+  };
+
+  const older = h.service.source({ category: 'opencode', item: 'reply' });
+  await oldStartedPromise;
+  const newerResult = await other.source({ category: 'opencode', item: 'reply' });
+  assert.equal(newerResult.instances[0].properties.text.longText.text, 'newer cache');
+  releaseOld();
+  const olderResult = await older;
+  assert.equal(olderResult.instances[0].properties.text.longText.text, 'older live');
+
+  const persisted = readCache(h);
+  assert.equal(persisted.entries['reply:' + id].value.text, 'newer cache');
+  assert.ok(persisted.entries['sessions:first'], 'unrelated page cache entry was evicted');
+  assert.ok(persisted.entries['active-map'], 'unrelated active-map entry was evicted');
+  assert.equal(writes, 1, 'older no-op batch must not rewrite the cache');
+});
+
+test('older separate service instance keeps a divergent foreign page cache entry', async () => {
+  const h = harness();
+  setConnected(h);
+  const olderID = 'ses_page_older';
+  const newerID = 'ses_page_newer';
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  h.route('GET', '/api/session', async () => {
+    entered();
+    await gate;
+    return response(page([session(olderID, 'Older page', { time: { created: 1, updated: 1000 } })]));
+  });
+  h.route('GET', '/api/session', async () => {
+    return response(page([session(newerID, 'Newer page', { time: { created: 1, updated: 1001 } })]));
+  });
+
+  const other = recreatedService(h);
+  let writes = 0;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE) writes += 1;
+    return originalSet(key, value);
+  };
+
+  const older = h.service.source({ category: 'agent', item: 'chats' });
+  await started;
+  const newerResult = await other.source({ category: 'agent', item: 'chats' });
+  assert.equal(newerResult.instances[0].instanceId, newerID);
+  release();
+  const olderResult = await older;
+  assert.equal(olderResult.instances[0].instanceId, olderID);
+
+  const persisted = readCache(h);
+  assert.equal(persisted.entries['sessions:first'].value.data[0].id, newerID,
+    'older instance replaced a divergent foreign page entry');
+  assert.equal(writes, 1, 'only the newer instance should commit');
+});
+
+test('oversized active snapshot does not leave an orphan full snapshot', async () => {
+  const h = harness();
+  setConnected(h);
+  h.route('GET', '/api/session/active', response({ data: { ses_active_small: { type: 'running' } } }));
+  h.route('GET', '/api/session/ses_active_small', response({ data: session('ses_active_small', 'Small') }));
+  h.route('GET', '/api/session/ses_active_small/permission', response({ data: [] }));
+  h.route('GET', '/api/session/ses_active_small/form', response({ data: [] }));
+  await active(h);
+
+  const cache = readCache(h);
+  cache.entries.active.value = { sessions: [] };
+  writeCache(h, cache);
+  h.setNow(1700000001000);
+
+  const hugeTitle = 'y'.repeat(300000);
+  h.route('GET', '/api/session/active', response({ data: { ses_active_huge: { type: 'running' } } }));
+  h.route('GET', '/api/session/ses_active_huge', response({ data: session('ses_active_huge', hugeTitle) }));
+  h.route('GET', '/api/session/ses_active_huge/permission', response({ data: [] }));
+  h.route('GET', '/api/session/ses_active_huge/form', response({ data: [] }));
+
+  let writes = 0;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE) writes += 1;
+    return originalSet(key, value);
+  };
+
+  const result = await active(h);
+  assert.deepEqual(result.instances.map(instance => instance.instanceId), ['ses_active_huge']);
+  assert.equal(writes, 1);
+  const persisted = readCache(h);
+  assert.equal(persisted.entries.active, undefined, 'unpaired full snapshot was kept');
+  assert.deepEqual(persisted.entries['active-map'].value.ids, ['ses_active_huge']);
+  assert.equal(persisted.entries['active-map'].written, 1700000001000);
+  assert.ok(Buffer.byteLength(String(h.storage.values.get(CACHE)), 'utf8') <= 262144);
+});
+
+test('oversized incoming cache entry is rejected before evicting valid entries', async () => {
+  const h = harness();
+  const id = 'ses_oversized';
+  const hugeTitle = 'x'.repeat(300000);
+  setConnected(h, { reply_count: 1, selected: { session_id: id, title: id } });
+  writeCache(h, {
+    version: 1, generation: 'gen', url: 'http://localhost:4096', username: 'opencode',
+    entries: {
+      'sessions:other': { expires: 1700000060000, written: 1700000000000, value: page([]) },
+      'active-map': { expires: 1700000050000, written: 1700000000000, value: { ids: [] } }
+    }
+  });
+  h.route('GET', '/api/session', response(page([session(id, hugeTitle, { time: { created: 1, updated: 1005 } })])));
+  h.route('GET', req => req.path === `/api/session/${id}/message`, response({
+    data: [{ id: 'msg_oversized', type: 'assistant', time: { created: 900, completed: 1000 }, content: [{ type: 'text', text: 'small reply' }] }],
+    cursor: { next: null }
+  }));
+
+  let writes = 0;
+  const originalSet = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === CACHE) writes += 1;
+    return originalSet(key, value);
+  };
+
+  const result = await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(result.instances.length, 1);
+  assert.equal(result.instances[0].properties.text.longText.text, 'small reply');
+  assert.equal(writes, 1);
+  const persisted = readCache(h);
+  assert.equal(persisted.entries['sessions:first'], undefined, 'oversized page was committed');
+  assert.ok(persisted.entries['sessions:other'], 'valid unrelated page entry was evicted for an oversized entry');
+  assert.deepEqual(persisted.entries['active-map'].value, { ids: [] });
+  assert.equal(persisted.entries['reply:' + id].value.text, 'small reply');
+  assert.ok(Buffer.byteLength(String(h.storage.values.get(CACHE)), 'utf8') <= 262144);
 });
 
 test('cache expiry is checked with the current clock inside one request', async () => {

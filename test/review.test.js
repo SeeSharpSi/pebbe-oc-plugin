@@ -551,8 +551,7 @@ test('legacy credential state stays untouched by source cache writes and disconn
     await service.config({ type: 'disconnect' });
     assert.equal(h.storage.values.has(stateKey), false);
     resolveFetch(response({ data: {} }));
-    const result = await sourcePromise;
-    assert.deepEqual(result.instances, []);
+    await assert.rejects(sourcePromise, error => error.code === 'AUTH_REQUIRED');
     assert.equal(h.storage.values.has(stateKey), false);
     assert.equal(stateWrites, 0);
     assert.ok(h.requests.every(req => req.method === 'GET'));
