@@ -1684,9 +1684,14 @@
           if (!chosen && text) { chosen = message; chosenText = text; }
         });
         var next = response.cursor.next === undefined ? null : response.cursor.next;
-        if (chosen || !response.data.length || next === null || next === '') break;
-        if (next.length > 4096 || seenCursors[next]) {
+        if (chosen || next === null || next === '') break;
+        if (!response.data.length || seenCursors[next]) {
           throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid pagination data.');
+        }
+        if (inspected >= 20) {
+          var error = makeError('PLUGIN_UNAVAILABLE', 'No readable reply in the latest 20 assistant messages.');
+          error.historyLimit = true;
+          throw error;
         }
         seenCursors[next] = true;
         cursor = next;
@@ -1804,6 +1809,17 @@
       });
     }
 
+    // A bounded search can be inconclusive for one session while the other
+    // rows and pending requests are still useful. Never cache this as empty.
+    async function batchReply(state, meta, writeBatch) {
+      try {
+        return await sourceAssistantReply(state, meta.session_id, meta.sessionInfo, writeBatch);
+      } catch (error) {
+        if (error && error.historyLimit) return { unavailable: true };
+        throw error;
+      }
+    }
+
     function repliesInstance(state, meta, reply, defaultID) {
       var name = meta.nickname || meta.title;
       var properties = {
@@ -1813,7 +1829,9 @@
         is_default: { boolean: { value: meta.session_id === defaultID } },
         url: { longText: { text: meta.url } }
       };
-      if (reply) {
+      if (reply && reply.unavailable) {
+        properties.status = { shortText: { text: 'Unknown' }, longText: { text: 'Reply unavailable' } };
+      } else if (reply) {
         var complete = typeof reply.message.time.completed === 'number';
         var updated = complete ? reply.message.time.completed : reply.message.time.created;
         var statusText = replyStatus(reply.message);
@@ -1870,7 +1888,7 @@
                 url: sessionURL(state.url, session.id), sessionInfo: session
               };
             }
-            var reply = await sourceAssistantReply(state, meta.session_id, meta.sessionInfo, writeBatch);
+            var reply = await batchReply(state, meta, writeBatch);
             return { instance: repliesInstance(state, meta, reply, defaultID), reply: reply, sessionId: meta.session_id };
           });
         }));
@@ -1957,6 +1975,8 @@
 
     function chatStatusInstance(state, meta, reply, permissionCount, questionCount, defaultID) {
       var name = meta.nickname || meta.title;
+      var unavailable = reply && reply.unavailable;
+      if (unavailable) reply = null;
       var unread = !!(reply && state.last_seen[meta.session_id] !== reply.message.id);
       var reason = permissionCount > 0 ? 'permission' : questionCount > 0 ? 'question' : unread ? 'unread' : 'none';
       var shortReason = reason === 'permission' ? 'Perm' : reason === 'question' ? 'Ask' : reason === 'unread' ? 'Unread' : 'None';
@@ -1975,6 +1995,13 @@
         url: { longText: { text: sessionURL(state.url, meta.session_id) } }
       };
       addSessionMetrics(properties, meta.sessionInfo);
+      if (unavailable) {
+        delete properties.unread;
+        if (!permissionCount && !questionCount) {
+          delete properties.needs_action;
+          properties.reason = { shortText: { text: 'Unknown' }, longText: { text: 'Reply unavailable' } };
+        }
+      }
       if (reply) properties.message_id = { longText: { text: reply.message.id } };
       var updated = reply ? (typeof reply.message.time.completed === 'number' ? reply.message.time.completed : reply.message.time.created) : meta.updated;
       if (typeof updated === 'number' && Number.isFinite(updated) && updated >= 0) {
@@ -2016,7 +2043,7 @@
       try {
         instances = await Promise.all(ids.map(function (id) {
           return limit(async function () {
-            var reply = await sourceAssistantReply(state, id, metas[id].sessionInfo, writeBatch);
+            var reply = await batchReply(state, metas[id], writeBatch);
             return chatStatusInstance(state, metas[id], reply, permissionCounts[id] || 0, questionCounts[id] || 0, defaultID);
           });
         }));

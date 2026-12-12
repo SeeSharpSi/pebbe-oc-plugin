@@ -47,6 +47,39 @@ function form(id, sessionID, title = 'Question') {
 }
 function action(h, name, args) { return h.service.action({ action: name, args }); }
 
+for (const item of ['reply', 'replies', 'chat_status', 'mark_chat_read']) {
+  test(`${item} distinguishes a bounded search from an empty reply history`, async () => {
+    const h = harness({ selected: { session_id: 'ses_a', title: 'Alpha' } });
+    const batch = item === 'replies' || item === 'chat_status';
+    if (batch) {
+      addList(h, [session('ses_a'), session('ses_b')]);
+      addMessages(h, 'ses_b', [textMessage('msg_b', 'Still available')]);
+      if (item === 'chat_status') addPending(h, [permission('perm_a', 'ses_a')]);
+    } else addSession(h, 'ses_a');
+    for (let i = 0; i < 4; i++) {
+      const rows = Array.from({ length: 5 }, (_, j) => ({
+        id: `msg_${i}_${j}`, type: 'assistant', time: { created: 1 }, content: [{ type: 'tool' }]
+      }));
+      h.route('GET', messagePath('ses_a'), response(page(rows, `cursor${i}`)));
+    }
+    if (batch) {
+      const [a, b] = (await source(h, item)).instances.map(row => row.properties);
+      assert.equal(b.message_id.longText.text, 'msg_b');
+      assert.equal(a.message_id, undefined);
+      if (item === 'chat_status') {
+        assert.equal(a.unread, undefined);
+        assert.equal(a.needs_action.boolean.value, true);
+        assert.equal(a.reason.longText.text, 'Permission');
+      } else assert.equal(a.status.longText.text, 'Reply unavailable');
+    } else {
+      const pending = item === 'reply' ? source(h, item) : action(h, item, { session_id: 'ses_a' });
+      await assert.rejects(pending, { code: 'PLUGIN_UNAVAILABLE' });
+      assert.deepEqual(h.storage.values.get(KEY).last_seen, {});
+    }
+    assert.equal(h.requests.filter(req => req.path === messagePath('ses_a')).length, 4);
+  });
+}
+
 test('manifest declares chat status, permission source, and attention actions', () => {
   const sources = manifest.plugin.sources;
   const status = sources.find(item => item.items[0] === 'chat_status');
