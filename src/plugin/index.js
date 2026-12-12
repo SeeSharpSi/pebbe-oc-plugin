@@ -211,7 +211,7 @@
       if (!context) {
         context = {
           loaded: false, pending: null, envelope: null, stale: false, startedAt: now(),
-          cacheUsed: false, activeMap: null, activeMapPending: null
+          cacheUsed: false, activeMap: null, activeMapPending: null, activeMapFailed: false
         };
         snapshotCacheContexts.set(state, context);
       }
@@ -1219,12 +1219,12 @@
       return cursor;
     }
 
-    async function sessionsPage(state, cursor, bypassCache, writeBatch, coalesceReads) {
+    async function sessionsPage(state, cursor, options) {
       var params = 'limit=' + PAGE_LIMIT + '&parentID=null&archived=false';
       if (cursor !== null) params += '&cursor=' + encodeURIComponent(cursor);
       else params += '&order=desc';
       var cacheName = 'sessions:' + (cursor === null ? 'first' : cursor);
-      var cached = bypassCache ? null : await readSnapshotCache(state, cacheName);
+      var cached = options.bypassCache ? null : await readSnapshotCache(state, cacheName);
       var response = cached;
       if (response) {
         try {
@@ -1232,7 +1232,7 @@
           response.data.forEach(function (item) { validSession(item); });
         } catch (_) { response = null; cached = null; }
       }
-      if (!response) response = await (coalesceReads && !bypassCache
+      if (!response) response = await (options.coalesceReads && !options.bypassCache
         ? sourceRead(state, '/session?' + params, true)
         : api(state, '/session?' + params));
       if (!response || !Array.isArray(response.data) || !response.cursor || typeof response.cursor !== 'object' ||
@@ -1241,10 +1241,10 @@
       }
       response.data.forEach(function (item) { validSession(item); });
       if (response.cursor.next === undefined) response.cursor.next = null;
-      if (!cached) {
+      if (!cached && !options.skipWrite) {
         await writeSnapshotCache(state, cacheName, {
           data: response.data.map(safeSessionSnapshot), cursor: { next: response.cursor.next }
-        }, undefined, writeBatch);
+        }, undefined, options.writeBatch);
       }
       return response;
     }
@@ -1259,32 +1259,39 @@
       return true;
     }
 
-    async function allSessions(state) {
-      var all = [];
+    async function resolveTitle(state, lower) {
+      var match = null;
       var ids = Object.create(null);
       var seenCursors = Object.create(null);
       var cursor = null;
       for (var page = 0; page < MAX_PAGES; page += 1) {
-        var response = await sessionsPage(state, cursor, true);
+        var response = await sessionsPage(state, cursor, { bypassCache: true, skipWrite: true });
         response.data.forEach(function (item) {
-          if (!validateListSession(item)) return;
-          if (!ids[item.id]) { ids[item.id] = true; all.push(item); }
+          if (!validateListSession(item) || ids[item.id]) return;
+          ids[item.id] = true;
+          if (titleOf(item).toLowerCase().indexOf(lower) === -1) return;
+          if (match) throw makeError('INVALID_ARGS', 'Chat title is ambiguous.');
+          match = item.id;
         });
         var next = response.cursor.next;
-        if (next === null || next === '') return all;
+        if (next === null || next === '') {
+          if (!match) throw makeError('INVALID_ARGS', 'Chat not found.');
+          return match;
+        }
         if (typeof next !== 'string' || next.length > 4096 || seenCursors[next]) {
           throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid pagination data.');
         }
-        if (page === MAX_PAGES - 1) throw makeError('PLUGIN_UNAVAILABLE', 'Too many sessions to resolve chat safely.');
         seenCursors[next] = true;
         cursor = next;
       }
-      return all;
+      throw makeError('PLUGIN_UNAVAILABLE', 'Too many sessions to resolve chat safely.');
     }
 
     async function chatRows(state, cursor, includeInfo, writeBatch, coalesceReads, bypassCache) {
       cursor = validateCursor(cursor);
-      var page = await sessionsPage(state, cursor, !!bypassCache, writeBatch, coalesceReads);
+      var page = await sessionsPage(state, cursor, {
+        bypassCache: bypassCache, writeBatch: writeBatch, coalesceReads: coalesceReads
+      });
       var sessions = [];
       page.data.forEach(function (item) {
         if (!validateListSession(item)) return;
@@ -1748,7 +1755,8 @@
     async function sourceAssistantReply(state, id, session, writeBatch) {
       var updated = session && session.time && session.time.updated;
       var cached = await readSnapshotCache(state, 'reply:' + id);
-      if (cached && Object.keys(cached).sort().join(',') === 'completed,created,failed,finish,id,text,updated' && cached.failed === false &&
+      var context = cacheContext(state);
+      if (cached && !context.activeMapFailed && Object.keys(cached).sort().join(',') === 'completed,created,failed,finish,id,text,updated' && cached.failed === false &&
           typeof updated === 'number' && Number.isFinite(updated) && updated >= 0 && cached.updated === updated &&
           /^msg_[A-Za-z0-9_-]{1,196}$/.test(cached.id) && typeof cached.text === 'string' && cached.text.length <= 16384 &&
           typeof cached.created === 'number' && Number.isFinite(cached.created) && cached.created >= 0 && typeof cached.completed === 'number' && Number.isFinite(cached.completed) && cached.completed >= 0 &&
@@ -1760,7 +1768,9 @@
           }
         } catch (activeError) {
           if (activeError && activeError.code === 'CACHE_STALE') throw activeError;
-          /* failure must refresh rather than serve cache */
+          // Bypass cached replies for the rest of this scan. A new source
+          // request gets its own context and can check activity again.
+          context.activeMapFailed = true;
         }
       }
       var reply = await latestAssistantReply(state, id, true);
@@ -3308,12 +3318,7 @@
             if (partialNickIDs.length > 1) throw makeError('INVALID_ARGS', 'Chat nickname is ambiguous.');
             if (partialNickIDs.length === 1) id = partialNickIDs[0];
           }
-          if (!id) {
-            var all = await allSessions(state);
-            var titleMatches = all.filter(function (item) { return titleOf(item).toLowerCase().indexOf(lower) !== -1; });
-            if (titleMatches.length !== 1) throw makeError('INVALID_ARGS', titleMatches.length ? 'Chat title is ambiguous.' : 'Chat not found.');
-            id = titleMatches[0].id;
-          }
+          if (!id) id = await resolveTitle(state, lower);
         }
         if (!sessionID(id)) throw makeError('INVALID_ARGS', 'Invalid session ID.');
         session = await getSession(state, id);

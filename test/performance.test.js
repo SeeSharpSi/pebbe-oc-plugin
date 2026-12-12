@@ -587,6 +587,34 @@ test('twenty completed reply cache hits share one active-map read and fit bounde
   assert.ok(Buffer.byteLength(String(h.storage.values.get(CACHE)), 'utf8') <= 262144);
 });
 
+test('an unavailable active map is checked once per scan and never authorizes cached replies', async () => {
+  const h = harness();
+  const ids = Array.from({ length: 20 }, (_, i) => `ses_fail${i}`);
+  const { cache } = await populateWarmReplies(h, ids);
+  delete cache.entries['active-map'];
+  writeCache(h, cache);
+  h.requests.length = 0;
+  h.route('GET', '/api/session/active', response({}, 503));
+  addFreshReplyRoutes(h, ids);
+  const result = await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.deepEqual(result.instances.map(row => row.properties.text.longText.text), ids.map((_, i) => `fresh ${i}`));
+  assert.equal(h.requests.length, 21);
+  h.route('GET', '/api/session/active', response({ data: {} }));
+  await h.service.source({ category: 'opencode', item: 'replies' });
+  assert.equal(h.requests.length, 22);
+  assert.deepEqual(h.unexpected, []);
+});
+
+test('ambiguous title preflight stops on the first page without writing snapshots', async () => {
+  const h = harness();
+  setConnected(h);
+  h.route('GET', '/api/session', response(page([session('ses_a', 'Work A'), session('ses_b', 'Work B')], 'more')));
+  await assert.rejects(h.service.action({ action: 'send_to_agent', args: { chat_id: 'Work', message: 'hello' } }),
+    { code: 'INVALID_ARGS', message: 'Chat title is ambiguous.' });
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.storage.values.has(CACHE), false);
+});
+
 test('warm completed reply cache reads one generation-checked envelope and never writes', async () => {
   const h = harness();
   const ids = Array.from({ length: 20 }, (_, index) => `ses_warm${index}`);
@@ -1061,19 +1089,20 @@ test('rotation during the cache write merge cannot clobber a newer generation ca
 test('foreign page cache older than the request is replaced by a newer observation', async () => {
   const h = harness();
   setConnected(h);
-  writeCache(h, {
+  const foreign = {
     version: 1, generation: 'gen', url: 'http://localhost:4096', username: 'opencode',
     entries: {
       'sessions:first': { expires: 1700000060000, written: 1700000000000, value: page([session('ses_old_page', 'Old page')]) }
     }
+  };
+  h.route('GET', '/api/session', () => {
+    // Another runtime commits its older observation after our cache miss.
+    writeCache(h, foreign);
+    return response(page([session('ses_new_a', 'Alpha'), session('ses_new_b', 'Alphabet')]));
   });
-  h.route('GET', '/api/session', response(page([session('ses_new_a', 'Alpha'), session('ses_new_b', 'Alphabet')])));
 
   const service = recreatedService(h, 1700000001000);
-  await assert.rejects(
-    service.action({ action: 'send_to_agent', args: { message: 'hello', chat_id: 'Alpha' } }),
-    error => error.code === 'INVALID_ARGS' && /ambiguous/i.test(error.message)
-  );
+  await service.source({ category: 'agent', item: 'chats' });
   assert.equal(h.requests.some(req => req.method === 'POST'), false);
   const cache = readCache(h);
   assert.deepEqual(cache.entries['sessions:first'].value.data.map(item => item.id), ['ses_new_a', 'ses_new_b']);
