@@ -218,13 +218,17 @@ test('in-flight source reads partition delimiter-containing credentials', async 
   };
   h.route('GET', '/api/session/active', activeRoute);
   h.route('GET', '/api/session/active', activeRoute);
+  // The first identity goes stale and must retry with the second credentials.
+  h.route('GET', '/api/session/active', activeRoute);
   const [first, second] = await Promise.all([
     h.service.source({ category: 'opencode', item: 'active_session' }),
     h.service.source({ category: 'opencode', item: 'question' })
   ]);
   assert.deepEqual(first.instances, []);
   assert.deepEqual(second.instances, []);
-  assert.equal(count, 2);
+  assert.equal(count, 3);
+  assert.notEqual(h.requests[0].headers.Authorization, h.requests[1].headers.Authorization);
+  assert.equal(h.requests[2].headers.Authorization, 'Basic ' + Buffer.from('a:b\nc').toString('base64'));
 });
 
 test('legacy cache metadata in-flight work partitions by password', async () => {
@@ -257,6 +261,7 @@ test('legacy cache metadata in-flight work partitions by password', async () => 
   };
   h.route('GET', '/api/session/active', activeRoute);
   h.route('GET', '/api/session/active', activeRoute);
+  h.route('GET', '/api/session/active', activeRoute);
   const first = h.service.source({ category: 'opencode', item: 'active_session' });
   await started;
   h.storage.values.set(STATE, secondState);
@@ -264,7 +269,9 @@ test('legacy cache metadata in-flight work partitions by password', async () => 
   await second;
   releaseLegacyRead();
   await first;
-  assert.equal(activeReads, 2);
+  assert.equal(activeReads, 3);
+  assert.notEqual(h.requests[0].headers.Authorization, h.requests[1].headers.Authorization);
+  assert.equal(h.requests[0].headers.Authorization, h.requests[2].headers.Authorization);
   assert.deepEqual(h.unexpected, []);
 });
 
@@ -302,7 +309,7 @@ test('legacy source load never writes credential state and cannot restore it aft
   await started;
   await h.service.config({ type: 'disconnect' });
   release();
-  await pendingSource;
+  await assert.rejects(pendingSource, { code: 'AUTH_REQUIRED' });
   assert.equal(h.storage.values.has(STATE), false);
   assert.equal(h.storage.values.has(CACHE), false);
 });

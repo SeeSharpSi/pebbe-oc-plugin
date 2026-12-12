@@ -80,6 +80,7 @@ test('legacy metadata write racing disconnect and reconnect cannot replace new i
   await h.service.config({ type: 'disconnect' });
   h.route('GET', '/api/info', response({ version: '2.2.1' }));
   await h.service.config({ type: 'connect', url: 'http://localhost:4096', username: 'opencode', password: 'new-secret' });
+  h.route('GET', '/api/session/active', response({ data: {} }));
   release();
   await sourcePromise;
   const savedRaw = h.storage.values.get(STATE);
@@ -87,7 +88,8 @@ test('legacy metadata write racing disconnect and reconnect cannot replace new i
   assert.equal(saved.password, 'new-secret');
   assert.ok(saved.cache_generation);
   assert.equal(h.storage.values.has(META), false);
-  assert.equal(h.storage.values.has(CACHE), false);
+  assert.equal(JSON.parse(h.storage.values.get(CACHE)).generation, saved.cache_generation);
+  assert.equal(h.requests.filter(req => req.path === '/api/session/active').length, 2);
   assert.deepEqual(h.unexpected, []);
 });
 

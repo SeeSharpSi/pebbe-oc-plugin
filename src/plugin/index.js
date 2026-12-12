@@ -28,6 +28,7 @@
   var DEFAULT_DELIVERY = 'queue';
   var MAX_ATTENTION_CHATS = 50;
   var requestCounter = 0;
+  var stateWriters = new WeakMap();
 
   function makeError(code, message, httpStatus) {
     var err = new Error(message);
@@ -124,7 +125,7 @@
       url: '', username: DEFAULT_USERNAME, password: '', version: '', mode: 'default_chat',
       directory: '', selected: null, lastSessionID: null, nicknames: {}, reply_count: DEFAULT_REPLY_COUNT,
       default_delivery: DEFAULT_DELIVERY, auth_method: '', last_seen: {}, cache_generation: '',
-      reply_alerts: false
+      reply_alerts: false, connection_id: ''
     };
   }
 
@@ -210,7 +211,7 @@
       if (!context) {
         context = {
           loaded: false, pending: null, envelope: null, stale: false, startedAt: now(),
-          cacheUsed: false, connectionFenced: false, activeMap: null, activeMapPending: null
+          cacheUsed: false, activeMap: null, activeMapPending: null
         };
         snapshotCacheContexts.set(state, context);
       }
@@ -228,45 +229,70 @@
       context.activeMapPending = null;
     }
 
-    function clearCacheWriteRegistry(state) {
+    function clearCacheWriteRegistry() {
       cacheWriteRegistry = { generation: null, orders: Object.create(null) };
     }
 
-    async function invalidateSnapshotCache(state) {
-      clearCacheWriteRegistry(state);
-      state.cache_generation = newCacheGeneration();
-      clearSnapshotCacheContext(state);
-      try { await storage.removeItem(SNAPSHOT_CACHE_KEY); } catch (_) {}
-      try { await storage.removeItem(LEGACY_CACHE_META_KEY); } catch (_) {}
+    // Serialize only storage commits. A slow network operation must never
+    // prevent disconnect from taking effect while its response is pending.
+    function serializeStateWrite(operation) {
+      var task = (stateWriters.get(storage) || Promise.resolve()).then(operation);
+      stateWriters.set(storage, task.then(function () {}, function () {}));
+      return task;
+    }
+
+    async function currentState(expected, options) {
+      var fresh = await load();
+      if (fresh.connection_id !== expected.connection_id || fresh.url !== expected.url ||
+          fresh.username !== expected.username || (options && options.focus ? !fresh.password || !/^2\./.test(fresh.version) :
+            fresh.password !== expected.password || fresh.version !== expected.version)) {
+        throw makeError('PLUGIN_UNAVAILABLE', 'Connection changed. Refresh and retry.');
+      }
+      return fresh;
+    }
+
+    function updateState(expected, change, options) {
+      return serializeStateWrite(async function () {
+        var fresh = await currentState(expected, options);
+        if (change) change(fresh);
+        if (options && options.invalidate) fresh.cache_generation = newCacheGeneration();
+        await save(fresh);
+        if (options && options.invalidate) {
+          clearCacheWriteRegistry();
+          try { await storage.removeItem(SNAPSHOT_CACHE_KEY); } catch (_) {}
+        }
+        return fresh;
+      });
+    }
+
+    function connectState(state, candidate) {
+      return updateState(state, function (fresh) {
+        if (fresh.url !== candidate.url || fresh.username !== candidate.username) {
+          fresh.directory = '';
+          fresh.selected = null;
+          fresh.lastSessionID = null;
+          fresh.nicknames = {};
+          fresh.last_seen = {};
+          fresh.mode = 'default_chat';
+        }
+        fresh.url = candidate.url;
+        fresh.username = candidate.username;
+        fresh.password = candidate.password;
+        fresh.auth_method = candidate.auth_method;
+        fresh.version = candidate.version;
+        fresh.connection_id = newCacheGeneration();
+      }, { invalidate: true });
     }
 
     async function invalidateAfterMutation(state) {
-      clearCacheWriteRegistry(state);
       clearSnapshotCacheContext(state);
-      try {
-        var fresh = await load();
-        if (fresh.url === state.url && fresh.username === state.username && fresh.password === state.password && fresh.version === state.version) {
-          await invalidateSnapshotCache(fresh);
-          await save(fresh);
-        } else {
-          clearSnapshotCacheContext(fresh);
-          await storage.removeItem(SNAPSHOT_CACHE_KEY);
-        }
-      } catch (_) { try { await storage.removeItem(SNAPSHOT_CACHE_KEY); } catch (_) {} }
+      try { await updateState(state, null, { invalidate: true }); }
+      catch (_) { try { await storage.removeItem(SNAPSHOT_CACHE_KEY); } catch (_) {} }
     }
 
     async function invalidateBeforeMutation(state) {
-      clearCacheWriteRegistry(state);
       clearSnapshotCacheContext(state);
-      var fresh = await load();
-      if (fresh.url !== state.url || fresh.username !== state.username || fresh.password !== state.password || fresh.version !== state.version) {
-        clearSnapshotCacheContext(fresh);
-        throw makeError('PLUGIN_UNAVAILABLE', 'Connection changed before mutation. Refresh and retry.');
-      }
-      fresh.cache_generation = newCacheGeneration();
-      clearSnapshotCacheContext(fresh);
-      await save(fresh);
-      try { await storage.removeItem(SNAPSHOT_CACHE_KEY); } catch (_) {}
+      await updateState(state, null, { invalidate: true });
     }
 
     function legacyMetaValid(meta, state) {
@@ -462,27 +488,15 @@
 
     async function fenceSnapshotContext(state) {
       var context = snapshotCacheContexts.get(state);
-      if (!context || (!context.cacheUsed && !context.connectionFenced)) return true;
+      if (!context) return true;
       if (context.stale) return false;
-      try {
-        if (await persistedGenerationMatches(state)) return true;
-      } catch (_) {}
+      if (await connectionFreshness(state) === 'current') return true;
       markSnapshotContextStale(state);
       return false;
     }
 
     async function persistedGenerationMatches(state) {
-      try {
-        var raw = await storage.getItem(STATE_KEY);
-        var saved = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        if (!isPlainObject(saved) || saved.url !== state.url || saved.username !== state.username ||
-            saved.password !== state.password || saved.version !== state.version) return false;
-        if (saved.cache_generation) return saved.cache_generation === state.cache_generation;
-        if (!state.cache_generation) return false;
-        var rawMeta = await storage.getItem(LEGACY_CACHE_META_KEY);
-        var meta = parseLegacyMeta(rawMeta);
-        return legacyMetaValid(meta, state) && meta.generation === state.cache_generation;
-      } catch (_) { return false; }
+      return !!state.cache_generation && await connectionFreshness(state) === 'current';
     }
 
     async function notificationGenerationMatches(state) {
@@ -492,15 +506,12 @@
       return persistedGenerationMatches(state);
     }
 
-    // Configuration listing is not a source retry path. Distinguish a stale
-    // generation from a disconnected state so the caller can return the
-    // original live result, retry once, or ask the user to reset the cursor.
-    async function sessionListFreshness(state) {
+    async function connectionFreshness(state) {
       try {
         var raw = await storage.getItem(STATE_KEY);
         var saved = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (!isPlainObject(saved) || !saved.url || !saved.username || !saved.password || !saved.version) return 'disconnected';
-        if (saved.url !== state.url || saved.username !== state.username ||
+        if ((saved.connection_id || '') !== state.connection_id || saved.url !== state.url || saved.username !== state.username ||
             saved.password !== state.password || saved.version !== state.version) return 'rotated';
         if (!state.cache_generation) return saved.cache_generation ? 'rotated' : 'current';
         if (saved.cache_generation) return saved.cache_generation === state.cache_generation ? 'current' : 'rotated';
@@ -2671,17 +2682,8 @@
         var info = await api(candidate, '/info');
         var version = info && info.version;
         if (typeof version !== 'string' || !/^2\./.test(version)) throw makeError('INVALID_ARGS', 'OpenCode V2 server required.');
-        if (state.url !== url || state.username !== username) {
-          candidate.directory = '';
-          candidate.selected = null;
-          candidate.lastSessionID = null;
-          candidate.nicknames = {};
-          candidate.last_seen = {};
-          candidate.mode = 'default_chat';
-        }
         candidate.version = version;
-        await invalidateSnapshotCache(candidate);
-        await save(candidate);
+        candidate = await connectState(state, candidate);
         if (state.url !== url || state.username !== username) await clearReplyAlertState();
         else clearReplyLaunchRoutes();
         refresh();
@@ -2704,17 +2706,8 @@
         }
         var pairVersion = pairInfo && pairInfo.version;
         if (typeof pairVersion !== 'string' || !/^2\./.test(pairVersion)) throw makeError('INVALID_ARGS', 'OpenCode V2 server required.');
-        if (state.url !== paired.origin || state.username !== DEFAULT_USERNAME) {
-          pairCandidate.directory = '';
-          pairCandidate.selected = null;
-          pairCandidate.lastSessionID = null;
-          pairCandidate.nicknames = {};
-          pairCandidate.last_seen = {};
-          pairCandidate.mode = 'default_chat';
-        }
         pairCandidate.version = pairVersion;
-        await invalidateSnapshotCache(pairCandidate);
-        await save(pairCandidate);
+        pairCandidate = await connectState(state, pairCandidate);
         if (state.url !== paired.origin || state.username !== DEFAULT_USERNAME) await clearReplyAlertState();
         else clearReplyLaunchRoutes();
         refresh();
@@ -2722,9 +2715,15 @@
       }
 
       if (type === 'disconnect') {
-        try { await storage.removeItem(STATE_KEY); await storage.removeItem(SNAPSHOT_CACHE_KEY); await storage.removeItem(LEGACY_CACHE_META_KEY); }
+        try {
+          await serializeStateWrite(async function () {
+            await storage.removeItem(STATE_KEY);
+            await storage.removeItem(SNAPSHOT_CACHE_KEY);
+            await storage.removeItem(LEGACY_CACHE_META_KEY);
+            await clearReplyAlertState();
+          });
+        }
         catch (_) { throw makeError('PLUGIN_UNAVAILABLE', 'Secure storage is unavailable.'); }
-        await clearReplyAlertState();
         syncReplyAlertsEnabled(false);
         refresh();
         return status(emptyState());
@@ -2735,9 +2734,8 @@
         var tested = await api(state, '/info');
         var testedVersion = tested && tested.version;
         if (typeof testedVersion !== 'string' || !/^2\./.test(testedVersion)) throw makeError('INVALID_ARGS', 'OpenCode V2 server required.');
-        if (testedVersion !== state.version) await invalidateSnapshotCache(state);
-        state.version = testedVersion;
-        await save(state);
+        state = testedVersion === state.version ? await currentState(state) :
+          await updateState(state, function (fresh) { fresh.version = testedVersion; }, { invalidate: true });
         return status(state);
       }
 
@@ -2759,7 +2757,7 @@
             requireConnection(listState);
             continue;
           }
-          var listFreshness = await sessionListFreshness(listState);
+          var listFreshness = await connectionFreshness(listState);
           if (listFreshness === 'current') {
             return { sessions: list.sessions, next_cursor: list.next_cursor };
           }
@@ -2776,6 +2774,7 @@
       if (type === 'projects') {
         requireConnection(state);
         var projectResponse = await api(state, '/project');
+        await currentState(state);
         if (!Array.isArray(projectResponse)) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid projects.');
         return { projects: projectResponse.map(function (project) {
           if (!project || typeof project.id !== 'string' || typeof project.canonical !== 'string') {
@@ -2787,9 +2786,7 @@
 
       if (type === 'mode') {
         if (input.mode !== 'default_chat' && input.mode !== 'new_chat') throw makeError('INVALID_ARGS', 'Invalid mode.');
-        state.mode = input.mode;
-        await invalidateSnapshotCache(state);
-        await save(state);
+        state = await updateState(state, function (fresh) { fresh.mode = input.mode; }, { invalidate: true });
         refresh(['agent/configured', 'opencode/reply', 'opencode/replies', 'opencode/chat_status', 'opencode/question', 'opencode/execution', 'opencode/queue', 'opencode/shell', 'opencode/command']);
         return status(state);
       }
@@ -2798,17 +2795,14 @@
         if (!Number.isInteger(input.count) || input.count < 1 || input.count > MAX_REPLY_COUNT) {
           throw makeError('INVALID_ARGS', 'Reply session count must be a whole number from 1 to 20.');
         }
-        state.reply_count = input.count;
-        await invalidateSnapshotCache(state);
-        await save(state);
+        state = await updateState(state, function (fresh) { fresh.reply_count = input.count; }, { invalidate: true });
         refresh(['opencode/replies', 'opencode/chat_status']);
         return status(state);
       }
 
       if (type === 'default_delivery') {
         if (!validDelivery(input.delivery)) throw makeError('INVALID_ARGS', 'Delivery must be queue or steer.');
-        state.default_delivery = input.delivery;
-        await save(state);
+        state = await updateState(state, function (fresh) { fresh.default_delivery = input.delivery; });
         return status(state);
       }
 
@@ -2822,8 +2816,7 @@
         }
         var replyAlertsChanged = state.reply_alerts !== input.enabled;
         if (replyAlertsChanged) {
-          state.reply_alerts = input.enabled;
-          await save(state);
+          state = await updateState(state, function (fresh) { fresh.reply_alerts = input.enabled; });
           if (input.enabled) clearReplyLaunchRoutes();
           else await clearReplyAlertState();
         }
@@ -2833,9 +2826,7 @@
 
       if (type === 'directory') {
         if (!directoryPath(input.directory)) throw makeError('INVALID_ARGS', 'Directory must be an absolute server path.');
-        state.directory = input.directory;
-        await invalidateSnapshotCache(state);
-        await save(state);
+        state = await updateState(state, function (fresh) { fresh.directory = input.directory; }, { invalidate: true });
         refresh(['agent/configured', 'agent/chats', 'opencode/shell', 'opencode/command']);
         return status(state);
       }
@@ -2845,10 +2836,10 @@
         if (!sessionID(input.session_id)) throw makeError('INVALID_ARGS', 'Invalid session ID.');
         var selected = await getSession(state, input.session_id);
         if (archived(selected)) throw makeError('INVALID_ARGS', 'Archived sessions cannot be selected.');
-        state.selected = { session_id: selected.id, title: titleOf(selected) };
-        state.mode = 'default_chat';
-        await invalidateSnapshotCache(state);
-        await save(state);
+        state = await updateState(state, function (fresh) {
+          fresh.selected = { session_id: selected.id, title: titleOf(selected) };
+          fresh.mode = 'default_chat';
+        }, { invalidate: true });
         refresh(['agent/configured', 'opencode/reply', 'opencode/replies', 'opencode/chat_status', 'opencode/question', 'opencode/execution', 'opencode/queue', 'opencode/shell', 'opencode/command']);
         return status(state);
       }
@@ -2860,15 +2851,15 @@
         if (archived(namedSession)) throw makeError('INVALID_ARGS', 'Archived sessions cannot be saved.');
         var nickname = input.nickname.trim();
         if (nickname.length > 40 || /^(new|new chat)$/i.test(nickname)) throw makeError('INVALID_ARGS', 'Nickname is reserved or too long.');
-        Object.keys(state.nicknames).forEach(function (id) {
-          if (id !== input.session_id && nickname && state.nicknames[id].toLowerCase() === nickname.toLowerCase()) {
-            throw makeError('INVALID_ARGS', 'Nickname already in use.');
-          }
-        });
-        if (nickname) state.nicknames[input.session_id] = nickname;
-        else delete state.nicknames[input.session_id];
-        await invalidateSnapshotCache(state);
-        await save(state);
+        state = await updateState(state, function (fresh) {
+          Object.keys(fresh.nicknames).forEach(function (id) {
+            if (id !== input.session_id && nickname && fresh.nicknames[id].toLowerCase() === nickname.toLowerCase()) {
+              throw makeError('INVALID_ARGS', 'Nickname already in use.');
+            }
+          });
+          if (nickname) fresh.nicknames[input.session_id] = nickname;
+          else delete fresh.nicknames[input.session_id];
+        }, { invalidate: true });
         refresh(['agent/chats', 'agent/configured', 'opencode/active_session', 'opencode/reply', 'opencode/replies', 'opencode/chat_status', 'opencode/permission', 'opencode/question', 'opencode/execution', 'opencode/queue']);
         return status(state);
       }
@@ -2943,11 +2934,6 @@
         var replyID = state.mode === 'default_chat' && state.selected && sessionID(state.selected.session_id) ? state.selected.session_id :
           (sessionID(state.lastSessionID) ? state.lastSessionID : null);
         var replyResult = replyID ? await replyInstances(state, replyID) : [];
-        // A direct reply can be noncacheable (incomplete, failed, or textless)
-        // yet still be read from the old connection. Fence this path even when
-        // no cache entry was used.
-        var replyContext = cacheContext(state);
-        if (replyID && replyContext) replyContext.connectionFenced = true;
         return { validUntilMs: now() + 20000, instances: replyResult };
       }
       if (input.category === 'opencode' && input.item === 'replies') {
@@ -3012,17 +2998,12 @@
         // entry. Consume that stale marker before returning a live result from
         // the old state; retry from fresh persisted state.
         if (context.stale) continue;
-        if (!context.cacheUsed && !context.connectionFenced) return result;
-        // Final fence: all storage awaits inside the request are complete. If
-        // cache-derived or direct-reply data was returned but the persisted
-        // generation, credentials, or connection changed, discard it and retry
-        // once from the current persisted state. If the retry is also stale,
-        // fail closed rather than return data from an obsolete connection. The
-        // fence is itself a storage read, so it cannot be atomic with the
-        // return; it closes every rotation observable before this point.
+        // Live and empty server results need the same final check as cache hits.
+        if (!state.url || !state.password || !state.version ||
+            (input.category === 'agent' && input.item === 'configured')) return result;
         if (await fenceSnapshotContext(state)) return result;
       }
-      throw makeError('PLUGIN_UNAVAILABLE', 'Connection changed while reading cached data. Refresh and retry.');
+      throw makeError('PLUGIN_UNAVAILABLE', 'Connection changed while reading data. Refresh and retry.');
     }
 
     function makeMessageID() {
@@ -3130,10 +3111,12 @@
         if (!reply) return { text: 'Chat has no reply to mark read: ' + titleOf(session), refreshed: ['opencode/chat_status'] };
         messageID = reply.message.id;
       }
-      var fresh = await load();
-      if (!fresh.last_seen || typeof fresh.last_seen !== 'object' || Array.isArray(fresh.last_seen)) fresh.last_seen = {};
-      fresh.last_seen[session.id] = messageID;
-      await save(fresh);
+      await updateState(state, function (fresh) { fresh.last_seen[session.id] = messageID; });
+      // Independent runtimes do not share the writer queue. Detect a visible
+      // lost write without replaying an older marker over a newer one.
+      if ((await currentState(state)).last_seen[session.id] !== messageID) {
+        throw makeError('PLUGIN_UNAVAILABLE', 'Read marker changed. Refresh and retry.');
+      }
       return { text: 'Chat marked read: ' + titleOf(session), refreshed: ['opencode/chat_status'] };
     }
 
@@ -3360,13 +3343,7 @@
       }
       var focusWarning = false;
       try {
-        var freshState = await load();
-        if (freshState.url !== state.url || freshState.username !== state.username || !freshState.password || !/^2\./.test(freshState.version)) {
-          focusWarning = true;
-        } else {
-          freshState.lastSessionID = session.id;
-          await save(freshState);
-        }
+        await updateState(state, function (fresh) { fresh.lastSessionID = session.id; }, { focus: true });
       } catch (_) { focusWarning = true; }
       await invalidateAfterMutation(state);
       return {
