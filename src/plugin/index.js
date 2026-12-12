@@ -975,7 +975,7 @@
       return sanitizeReplyAlertBook(raw, scope);
     }
 
-    async function saveReplyAlertBook(book) {
+    async function saveReplyAlertBook(book, previous) {
       var keys = Object.keys(book.sessions).sort(function (a, b) {
         return book.sessions[b].completed - book.sessions[a].completed;
       });
@@ -985,7 +985,21 @@
         if (ids.length > MAX_REPLY_ALERT_IDS) book.sessions[id].ids = ids.slice(ids.length - MAX_REPLY_ALERT_IDS);
       });
       var serialized = JSON.stringify(book);
-      if (serializedByteLength(serialized) > MAX_REPLY_ALERT_BYTES) return false;
+      if (serialized === previous) return true;
+      var bytes = serializedByteLength(serialized);
+      if (bytes > MAX_REPLY_ALERT_BYTES) {
+        // Remove the oldest ID from each history in turn. IDs contain only
+        // ASCII identifier characters, so each costs its length plus a comma
+        // and two quotes. Keep the newest ID in every session.
+        for (var pass = 1; pass < MAX_REPLY_ALERT_IDS && bytes > MAX_REPLY_ALERT_BYTES; pass += 1) {
+          for (var j = Math.min(keys.length, MAX_REPLY_ALERT_SESSIONS) - 1; j >= 0 && bytes > MAX_REPLY_ALERT_BYTES; j -= 1) {
+            var history = book.sessions[keys[j]].ids;
+            if (history.length > 1) bytes -= history.shift().length + 3;
+          }
+        }
+        serialized = JSON.stringify(book);
+        if (serializedByteLength(serialized) > MAX_REPLY_ALERT_BYTES) return false;
+      }
       try { await storage.setItem(REPLY_ALERTS_KEY, serialized); return true; }
       catch (_) { return false; }
     }
@@ -993,7 +1007,7 @@
     function recordCompletedReply(book, completed) {
       if (!book.sessions[completed.sessionId]) book.sessions[completed.sessionId] = { completed: 0, ids: [] };
       var record = book.sessions[completed.sessionId];
-      if (record.ids.indexOf(completed.id) === -1) record.ids.push(completed.id);
+      if (record.ids.indexOf(completed.id) === -1 && completed.completed >= record.completed) record.ids.push(completed.id);
       if (record.ids.length > MAX_REPLY_ALERT_IDS) record.ids = record.ids.slice(record.ids.length - MAX_REPLY_ALERT_IDS);
       if (completed.completed > record.completed) record.completed = completed.completed;
     }
@@ -1040,6 +1054,7 @@
           await saveReplyAlertBook(book);
           return;
         }
+        var previous = JSON.stringify(book);
         var candidates = [];
         completed.forEach(function (alert) {
           var known = Object.prototype.hasOwnProperty.call(book.sessions, alert.sessionId);
@@ -1062,7 +1077,7 @@
           return true;
         }).slice(0, MAX_REPLY_NOTIFICATIONS);
         if (!unique.length) {
-          await saveReplyAlertBook(book);
+          await saveReplyAlertBook(book, previous);
           return;
         }
         var permission = await notificationPermission();
@@ -1097,7 +1112,7 @@
         candidates.forEach(function (alert) {
           if (!posted[alert.sessionId + '\n' + alert.id]) forgetCompletedReply(book, alert);
         });
-        await saveReplyAlertBook(book);
+        await saveReplyAlertBook(book, previous);
       } catch (_) {}
     }
 

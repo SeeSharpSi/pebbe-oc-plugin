@@ -46,6 +46,46 @@ function writing(id) {
 
 const source = h => h.service.source({ category: 'opencode', item: 'replies' });
 
+test('a full alert history keeps the newest IDs and skips unchanged writes', async () => {
+  const notifications = [];
+  const h = makeHarness({ showNotification: n => notifications.push(n) });
+  addReplies(h, [completed('msg_base', 'initial')]);
+  await source(h);
+  const book = JSON.parse(h.storage.values.get(ALERTS_KEY));
+  for (let i = 0; i < 19; i++) {
+    book.sessions[`ses_${i}`] = { completed: book.seededAt, ids: [] };
+  }
+  for (const record of Object.values(book.sessions)) {
+    for (let i = 0; i < 19; i++) record.ids.push(`msg_${String(i).padStart(32, '0')}`);
+  }
+  const current = book.sessions.ses_reply;
+  while (Buffer.byteLength(JSON.stringify(book)) < 16200) {
+    const record = Object.values(book.sessions).find(r => r.ids.length < 20);
+    record.ids.push('msg_' + 'x'.repeat(32));
+  }
+  const initial = JSON.stringify(book);
+  assert.ok(Buffer.byteLength(initial) <= 16384);
+  h.storage.values.set(ALERTS_KEY, initial);
+  let writes = 0;
+  const save = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = async (key, value) => {
+    if (key === ALERTS_KEY) writes++;
+    return save(key, value);
+  };
+  const id = 'msg_' + 'z'.repeat(196);
+  for (const offset of [70000, 140000]) {
+    h.setNow(book.seededAt + offset);
+    addReplies(h, [completed(id, 'new', current.completed + 1)], current.completed + 1);
+    await source(h);
+  }
+  const stored = h.storage.values.get(ALERTS_KEY);
+  assert.ok(Buffer.byteLength(stored) <= 16384);
+  assert.equal(JSON.parse(stored).sessions.ses_reply.ids.at(-1), id);
+  assert.equal(notifications.length, 1);
+  assert.equal(writes, 1);
+  assert.deepEqual(h.unexpected, []);
+});
+
 test('first successful replies snapshot seeds silently and later completion notifies once', async () => {
   const notifications = [];
   const h = makeHarness({ showNotification: notification => notifications.push(notification) });
